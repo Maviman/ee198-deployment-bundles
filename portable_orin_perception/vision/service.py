@@ -225,9 +225,11 @@ class VisionService:
         self.arena_px = self.slots[0].arena_px
 
         self.fuser = PoseFuser(self.vehicle_ids)
+        # partial: a pursuer whose tag is lost goes out as null and the controller stops only
+        # that car (with 3 cars, any one of 4 tags dropping out used to E-stop the whole fleet)
         self.builder = FrameBuilder(pursuer_ids=self.marker_map.pursuer_ids,
                                     evader_id=self.marker_map.evader_id,
-                                    hold_max_age_s=args.hold_max_age_s)
+                                    hold_max_age_s=args.hold_max_age_s, partial=True)
         self.lock = threading.Lock()            # fuser + builder + send counters
         self.targets = parse_targets(args.pose_target, 9870)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

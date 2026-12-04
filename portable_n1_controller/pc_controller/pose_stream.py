@@ -12,6 +12,10 @@ Frame format (one JSON object per UDP datagram):
 - t: perception timestamp in seconds (any monotonic clock; used for velocity
   finite-differencing, so it must be the CAPTURE time, not the send time).
 - headings in radians, arena frame, same convention as training (0 = +x, CCW+).
+- a pursuer may be null: the vision service sends one when that car's tag is lost
+  (partial frames) and the others are fresh, so one lost tag stops one car, not the
+  fleet. Only a source built with allow_missing=True accepts them (the real-time loop,
+  which stops that car); everywhere else a null pursuer is a malformed frame.
 - seq, lat: OPTIONAL. The fast vision path (portable_orin_perception/
   run_vision.py) adds a frame counter and its own capture->send latency in
   seconds, measured on the vision host's clock. The controller adds its own
@@ -28,12 +32,15 @@ import time
 from controller_runtime.pose_types import VehiclePose
 
 
-def _parse(frame: dict, expected_pursuers: int) -> tuple[list[VehiclePose], VehiclePose]:
+def _parse(frame: dict, expected_pursuers: int,
+           allow_missing: bool = False) -> tuple[list[VehiclePose | None], VehiclePose]:
     t = float(frame["t"])
     pursuers = [
-        VehiclePose(float(p["x"]), float(p["y"]), float(p["heading"]), t)
+        None if p is None else VehiclePose(float(p["x"]), float(p["y"]), float(p["heading"]), t)
         for p in frame["pursuers"]
     ]
+    if not allow_missing and any(p is None for p in pursuers):
+        raise ValueError(f"pursuer(s) {[i for i, p in enumerate(pursuers) if p is None]} missing")
     if len(pursuers) != expected_pursuers:
         raise ValueError(f"expected {expected_pursuers} pursuer poses, got {len(pursuers)}")
     ev = frame["evader"]
@@ -46,10 +53,12 @@ def parse_pose_frame(raw: bytes | str, *, expected_pursuers: int) -> tuple[list[
     return _parse(frame, expected_pursuers)
 
 
-def parse_pose_frame_meta(raw: bytes | str, *, expected_pursuers: int) -> tuple[list[VehiclePose], VehiclePose, dict]:
-    """parse_pose_frame plus the optional fields: {"seq": int|None, "lat": float|None}."""
+def parse_pose_frame_meta(raw: bytes | str, *, expected_pursuers: int,
+                          allow_missing: bool = False) -> tuple[list[VehiclePose | None], VehiclePose, dict]:
+    """parse_pose_frame plus the optional fields: {"seq": int|None, "lat": float|None}.
+    allow_missing: a pursuer whose tag is lost comes back as None instead of a ValueError."""
     frame = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
-    pursuers, evader = _parse(frame, expected_pursuers)
+    pursuers, evader = _parse(frame, expected_pursuers, allow_missing)
     lat = frame.get("lat")
     seq = frame.get("seq")
     return pursuers, evader, {"seq": None if seq is None else int(seq),
@@ -60,8 +69,10 @@ class UdpPoseSource:
     """Blocking-with-timeout UDP listener for perception frames. Returns None on
     timeout so the caller can trigger its dead-man stop instead of hanging."""
 
-    def __init__(self, listen_port: int, *, expected_pursuers: int, timeout_s: float = 0.3) -> None:
+    def __init__(self, listen_port: int, *, expected_pursuers: int, timeout_s: float = 0.3,
+                 allow_missing: bool = False) -> None:
         self.expected_pursuers = expected_pursuers
+        self.allow_missing = allow_missing       # null pursuers (lost tags) parse as None
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         # Small receive buffer on purpose: a backlog here is stale poses. The
         # fast path drains to the newest frame anyway; this caps the worst case.
@@ -116,7 +127,8 @@ class UdpPoseSource:
             finally:
                 self.sock.setblocking(True)
             try:
-                pursuers, evader, meta = parse_pose_frame_meta(raw, expected_pursuers=self.expected_pursuers)
+                pursuers, evader, meta = parse_pose_frame_meta(
+                    raw, expected_pursuers=self.expected_pursuers, allow_missing=self.allow_missing)
             except (ValueError, KeyError, TypeError) as exc:
                 self.bad_frames += 1
                 self.last_error = str(exc)
@@ -143,7 +155,8 @@ class UdpPoseSource:
         if newest is None:
             return None
         try:
-            pursuers, evader, meta = parse_pose_frame_meta(newest[0], expected_pursuers=self.expected_pursuers)
+            pursuers, evader, meta = parse_pose_frame_meta(
+                newest[0], expected_pursuers=self.expected_pursuers, allow_missing=self.allow_missing)
         except (ValueError, KeyError, TypeError) as exc:
             self.bad_frames += 1
             self.last_error = str(exc)

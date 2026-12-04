@@ -262,6 +262,13 @@ def main() -> None:
     m = loop.policy.metrics
     print(f"model: {args.model}  (N={loop.policy.num_pursuers}, obs {loop.policy.input_dim}, "
           f"capture_mode={m.get('capture_mode')}, evader_speed={m.get('evader_speed_frac')})")
+    # The saved hold radius (~/.arena/hold_radius, 0.6 m) is a 1-car setting: a 3-car commander
+    # wins only with every car within ~0.15 m of the evader, so holding cars at 0.6 m means it
+    # never can (Dec 3: one car held for most of a run). Only an explicit --hold-radius applies.
+    if args.hold_radius and not explicit_hold and loop.policy.num_pursuers > 1:
+        print(f"note: the hold radius from {hold_src} ({args.hold_radius:g} m) is for 1 car: off for this "
+              f"{loop.policy.num_pursuers}-car model (--hold-radius turns it on anyway)")
+        args.hold_radius = None
 
     link = None
     if args.esp == "auto":
@@ -280,7 +287,10 @@ def main() -> None:
         print("discovered: " + ", ".join(
             f"car {i} @ {found[i]['ip']} ({found[i].get('fw')})" for i in range(n_pursuers)))
     if args.esp:
-        targets = parse_targets(args.esp)
+        try:
+            targets = parse_targets(args.esp)
+        except ValueError as exc:               # e.g. two slots on one address: say so, no traceback
+            raise SystemExit(f"--esp {args.esp}: {exc}")
         n_pursuers = loop.policy.num_pursuers
         # Address ORDER is the fleet order: targets[i] must be the car flashed
         # with CAR_INDEX i, because that is the car that will act on cmd[i].

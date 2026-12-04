@@ -342,14 +342,16 @@ def _wifi_active(profile: str) -> tuple[str, str, str]:
     return iface, "", ""
 
 
-def hotspot_up(cfg: Config) -> None:
+def hotspot_up(cfg: Config) -> bool:
+    """True when the car hotspot is up. A failure is reported, not fatal: the dashboard and
+    the controller still come up, the cars just have no link until INITIALIZE succeeds."""
     if not cfg.control.local:
         warn(f"[fleet] hotspot = {cfg.hotspot} is the control Orin's: run `arena up` there")
-        return
+        return False
     iface, uuid, name = _wifi_active(cfg.hotspot)
     if name == cfg.hotspot:
         ok(f"car WiFi: hotspot {cfg.hotspot} already up on {iface}")
-        return
+        return True
     if uuid:
         WIFI_BEFORE.parent.mkdir(parents=True, exist_ok=True)
         WIFI_BEFORE.write_text(f"{uuid} {name}\n")
@@ -357,9 +359,12 @@ def hotspot_up(cfg: Config) -> None:
     if p.returncode != 0:
         if uuid:
             _nmcli("--wait", "45", "con", "up", "uuid", uuid, timeout=60)
-        die(f"could not start the car hotspot {cfg.hotspot}: {(p.stderr or p.stdout).strip()}")
+        bad(f"could not start the car hotspot {cfg.hotspot}: {(p.stderr or p.stdout).strip()}. "
+            "No car can link; press INITIALIZE again to retry")
+        return False
     ok(f"car WiFi: hotspot {cfg.hotspot} up on {iface}"
        + (f"; this Orin is OFF {name} (no internet) until `arena stop`" if name else ""))
+    return True
 
 
 def hotspot_down(cfg: Config) -> None:
@@ -386,40 +391,58 @@ def hotspot_cars(n: int, wait_s: float, discover=None, cache: Path = HOTSPOT_CAR
     """The cars on the hotspot as ip:8888 in CAR_INDEX order. Each car answers the firmware's
     {"probe": 1} broadcast with its index; one that is not up yet keeps the address it had
     last time (the hotspot's DHCP gives a car the same address again), so a car switched on
-    late still links. Two cars on one index, or a car never seen at all, stop `arena up`."""
+    late still links. A car never seen at all, or two cars on one index, get a silent slot and
+    a warning: the rest still link, and START stays refused until every slot has its car."""
     if discover is None:
         sys.path.insert(0, str(REPO / "portable_n1_controller"))
         from pc_controller.esp_link import discover_cars as discover  # noqa: E402
     found: dict[int, str] = {}
+    clash: dict[int, list[str]] = {}
     end = clock() + wait_s
     while True:
         seen = discover(timeout_s=1.0)
-        if -1 in seen:
-            die("two cars answer to one CAR_INDEX: " + ", ".join(
-                f"{d['ip']} (index {d['car']})" for d in seen[-1]) + ". Give each its own index")
+        for d in seen.get(-1, []):
+            clash.setdefault(int(d["car"]), []).append(d["ip"])
         found.update({i: d["ip"] for i, d in seen.items() if 0 <= i < n})
-        if len(found) == n or clock() >= end:
+        if len(set(found) | set(clash)) >= n or clock() >= end:
             break
     try:
         last = {int(k): v for k, v in json.loads(cache.read_text()).items()}
     except (OSError, ValueError):
         last = {}
+    # An address another car answered from is no longer this car's (DHCP reshuffled): two
+    # slots on one address would stop the controller from starting at all.
+    taken = {ip for j, ip in found.items() if j not in clash}
+    last = {i: ip for i, ip in last.items() if i in found or ip not in taken}
+    addrs = []
     for i in range(n):
-        if i in found:
+        if i in clash:
+            # never guess which of the two is the car in slot i: the wrong car would obey
+            bad(f"car {i}: two cars answer to this CAR_INDEX ({', '.join(sorted(set(clash[i])))}). "
+                "Neither is driven; give each its own index")
+            found.pop(i, None)
+            addrs.append(silent_slot(i))
+        elif i in found:
             ok(f"car {i} on the hotspot at {found[i]}")
+            addrs.append(f"{found[i]}:8888")
         elif i in last:
             warn(f"car {i} not answering yet: using its last address {last[i]} (power it on; "
                  "START waits for it)")
-            found[i] = last[i]
-    missing = [i for i in range(n) if i not in found]
-    if missing:
-        die(f"car(s) {missing} never joined the hotspot: powered on? On `radio wifi` with the "
-            "hotspot's password? (portable_n1_controller/tools/wifi_ap_test.py --provision "
-            "<USB port> --index <n>, one car on USB at a time)")
+            addrs.append(f"{last[i]}:8888")
+        else:
+            warn(f"car {i} has not joined the hotspot: powered on? On `radio wifi` with the "
+                 "hotspot's password? Press INITIALIZE again once it is on (START waits for it)")
+            addrs.append(silent_slot(i))
     cache.parent.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps({**{str(k): v for k, v in last.items()},
                                  **{str(k): v for k, v in found.items()}}))
-    return ",".join(f"{found[i]}:8888" for i in range(n))
+    return ",".join(addrs)
+
+
+def silent_slot(i: int) -> str:
+    """An address for car slot i where nothing answers. The controller needs one per slot (it
+    refuses two slots on one address); manual drive and calibration work, START stays refused."""
+    return f"127.0.0.1:{8900 + i}"
 
 
 def running_controller(cfg: Config) -> dict:
@@ -443,10 +466,14 @@ def usb_bench_esp(cfg: Config, n: int, running: dict, board: str | None = None) 
             die(f"--usb-board {board}: no such board on this Orin's USB; found "
                 + (", ".join(Path(x).name for x in ports) if ports else "none"))
         ports = pick
+    # No board, or no way to tell which one: nothing drives, but everything else still comes up.
+    nothing = ",".join(silent_slot(i) for i in range(n))
     if len(ports) != 1:
-        die("[fleet] esp = usb: " + (f"{len(ports)} car boards on this Orin's USB, pick one (the dashboard's "
-            "bench car menu, or arena up --usb-board <port>): " + ", ".join(Path(x).name for x in ports)
-            if ports else "no car board on this Orin's USB"))
+        warn("[fleet] esp = usb: " + (f"{len(ports)} car boards on this Orin's USB, pick one (the dashboard's "
+             "bench car menu, or arena up --usb-board <port>): " + ", ".join(Path(x).name for x in ports)
+             if ports else "no car board on this Orin's USB yet: plug one in (the dashboard links it)")
+             + ". No car is driven until then")
+        return nothing
     port, real = ports[0], os.path.realpath(ports[0])
     was = [t for t in running.get("esp", "").split(",") if t]
     if len(was) == n and any(t.startswith("serial:") and os.path.realpath(t[7:].split("@")[0]) == real
@@ -464,10 +491,12 @@ def usb_bench_esp(cfg: Config, n: int, running: dict, board: str | None = None) 
             except (ValueError, KeyError, TypeError):
                 pass
     if k is None:
-        die(f"the board on {Path(port).name} did not answer a probe: powered, current firmware, "
-            "no serial monitor holding the port?")
+        warn(f"the board on {Path(port).name} did not answer a probe: powered, current firmware, "
+             "no serial monitor holding the port? No car is driven")
+        return nothing
     if not 0 <= k < n:
-        die(f"the board on USB is car index {k}, but this model drives cars 0..{n - 1}")
+        warn(f"the board on USB is car index {k}, but this model drives cars 0..{n - 1}. No car is driven")
+        return nothing
     try:
         last = {int(a): b for a, b in json.loads(HOTSPOT_CARS.read_text()).items()}
     except (OSError, ValueError):
@@ -475,7 +504,9 @@ def usb_bench_esp(cfg: Config, n: int, running: dict, board: str | None = None) 
     ok(f"bench: car {k} on the USB cable ({Path(port).name}); the other car slots stay silent")
     # A silent slot needs an address of its own (the controller refuses two slots on one address):
     # the car's last hotspot address, else a local port nothing listens on.
-    return ",".join(f"serial:{port}" if i == k else f"{last[i]}:8888" if i in last else f"127.0.0.1:{8900 + i}"
+    ips = list(last.values())
+    last = {i: ip for i, ip in last.items() if ips.count(ip) == 1}     # a reshuffled cache: never two slots on one
+    return ",".join(f"serial:{port}" if i == k else f"{last[i]}:8888" if i in last else silent_slot(i)
                     for i in range(n))
 
 
@@ -1011,18 +1042,9 @@ def cmd_up(args, cfg: Config) -> None:
     v, c = cfg.vision, cfg.control
     model = args.model or cfg.model
     n = resolve_fleet(cfg, model, args.pursuers)
+    cars = not getattr(args, "no_cars", False)
+    restart = getattr(args, "restart", False)
     running = running_controller(cfg)
-    if cfg.hotspot:
-        if getattr(args, "restart", False):
-            _ctl(cfg, "disarm")
-        step(f"car WiFi: the control Orin's hotspot {cfg.hotspot}")
-        hotspot_up(cfg)
-    esp = args.esp or cfg.esp
-    if esp.strip() == "usb":
-        esp = usb_bench_esp(cfg, n, running, getattr(args, "usb_board", None))
-    elif cfg.hotspot and esp.strip() == "auto":
-        esp = hotspot_cars(n, args.wait)
-    esp = fleet_esp(esp, n)
     ensure_tuned(cfg)
     ctrl_addr = _control_addr_from_vision(cfg)
     vis_addr = "127.0.0.1" if cfg.single else (
@@ -1033,37 +1055,70 @@ def cmd_up(args, cfg: Config) -> None:
     feeds = ",".join(f"http://{vis_addr}:{cfg.preview_port + k}" for k in range(1, len(cfg.cameras))) \
         if cfg.cameras else ",".join(f"http://{vis_addr}:{p}" for p in cfg.feed_ports)
 
-    if not getattr(args, "restart", False):
-        # INITIALIZE (`arena up`) leaves a running controller alone, but one started for other
-        # cars or another model keeps driving those: e.g. BLE addresses after the fleet moved
-        # to the hotspot, or a car that came back on a new address. Restart it if they differ.
-        was = running
-        want = {"model": model, "esp": esp, "throttle-limit": cfg.throttle_limit or None}
-        if was and any(was.get(k) != v for k, v in want.items()):
-            _ctl(cfg, "disarm")
-            step(f"the running controller drives {was.get('model')} with cars {was.get('esp')}"
-                 f" (speed cap {was.get('throttle-limit') or 'none'}): restarting it for {model} with "
-                 f"cars {esp} (speed cap {cfg.throttle_limit or 'none'})")
-            run_on(c, "svc_stop controller", lib=True, timeout=30)
-    if getattr(args, "restart", False):
-        # svc_start leaves a running service alone, so a new model or car count needs this
-        _ctl(cfg, "disarm")
-        step("restarting the controller and the camera service with this fleet")
-        run_on(c, "svc_stop controller", lib=True, timeout=30)
-        run_on(v, "svc_stop vision", lib=True, timeout=30)
-    step(f"control: {c.target} -- hub + controller ({model}: {n} pursuer(s), cars {esp}) DISARMED")
+    # The dashboard first, whatever the cars are doing: it is where the operator calibrates,
+    # drives by hand and sees which car is missing. (Looking the cars up first meant a car
+    # that was off stopped `arena up` before the page existed.)
+    step(f"control: {c.target} -- hub (the dashboard)")
     run_on(c, f'''
 svc_start hub . {c.tools_python} -u deploy/hub.py --port {cfg.dash_port} --telemetry-port {cfg.tel_port} \
     --control-port {cfg.ctl_port} --preview http://{vis_addr}:{cfg.preview_port}{f" --feeds {feeds}" if feeds else ""}
+''', lib=True, check=True, timeout=30)
+
+    if not cars:
+        # Arena Start (`up --no-cars`): no car WiFi, no car links, no controller. INITIALIZE on
+        # the dashboard does those. A controller already running (CALIBRATE after INITIALIZE)
+        # keeps its cars, DISARMED.
+        if running:
+            _ctl(cfg, "disarm")
+            ok(f"controller left running with its cars ({running.get('esp')}), DISARMED")
+        else:
+            ok("cars: not started here. INITIALIZE on the dashboard brings up the car WiFi and the controller")
+    else:
+        hotspot_ok = True
+        if cfg.hotspot:
+            if restart:
+                _ctl(cfg, "disarm")
+            step(f"car WiFi: the control Orin's hotspot {cfg.hotspot}")
+            hotspot_ok = hotspot_up(cfg)
+        esp = args.esp or cfg.esp
+        if esp.strip() == "usb":
+            esp = usb_bench_esp(cfg, n, running, getattr(args, "usb_board", None))
+        elif cfg.hotspot and esp.strip() == "auto":
+            esp = hotspot_cars(n, args.wait) if hotspot_ok else ",".join(silent_slot(i) for i in range(n))
+        esp = fleet_esp(esp, n)
+
+        if not restart:
+            # INITIALIZE (`arena up`) leaves a running controller alone, but one started for other
+            # cars or another model keeps driving those: e.g. BLE addresses after the fleet moved
+            # to the hotspot, or a car that came back on a new address. Restart it if they differ.
+            was = running
+            want = {"model": model, "esp": esp, "throttle-limit": cfg.throttle_limit or None}
+            if was and any(was.get(k) != v for k, v in want.items()):
+                _ctl(cfg, "disarm")
+                step(f"the running controller drives {was.get('model')} with cars {was.get('esp')}"
+                     f" (speed cap {was.get('throttle-limit') or 'none'}): restarting it for {model} with "
+                     f"cars {esp} (speed cap {cfg.throttle_limit or 'none'})")
+                run_on(c, "svc_stop controller", lib=True, timeout=30)
+        else:
+            # svc_start leaves a running service alone, so a new model or car count needs this
+            _ctl(cfg, "disarm")
+            step("restarting the controller with this fleet")
+            run_on(c, "svc_stop controller", lib=True, timeout=30)
+        step(f"control: {c.target} -- controller ({model}: {n} pursuer(s), cars {esp}) DISARMED")
+        run_on(c, f'''
 svc_start controller portable_n1_controller {c.python} -u run_controller.py --model {shlex.quote(model)} \
     --source udp --pose-port {cfg.pose_port} --esp {shlex.quote(esp)} \
     --telemetry 127.0.0.1:{cfg.tel_port} --control-port {cfg.ctl_port} --start-disarmed\
     {f" --throttle-limit {shlex.quote(cfg.throttle_limit)}" if cfg.throttle_limit else ""}
 ''', lib=True, check=True, timeout=30)
-    # A controller that was already running keeps its arm state across `arena up`
-    # (svc_start leaves it alone). `up` promises DISARMED, so make it true before
-    # any pose can flow. A controller that is still starting is disarmed anyway.
-    _ctl(cfg, "disarm")
+        # A controller that was already running keeps its arm state across `arena up`
+        # (svc_start leaves it alone). `up` promises DISARMED, so make it true before
+        # any pose can flow. A controller that is still starting is disarmed anyway.
+        _ctl(cfg, "disarm")
+    if restart:
+        step("restarting the camera service with this fleet")
+        run_on(v, "svc_stop vision", lib=True, timeout=30)
+    controller = cars or bool(running)
     step(f"vision: {v.target} -- camera -> poses of {n} pursuer(s) + evader -> {ctrl_addr}:{cfg.pose_port}")
     # The other cameras go to the dashboard's tag check (the `feeds` service), started after
     # the vision service, which they never touch. The two share six cores, so the hot loop
@@ -1099,6 +1154,9 @@ sleep 0.5; sudo -n renice -n -10 -p $(pgrep -f "^python3 -u run_vision.py") >/de
         if ctl.get("armed"):
             _ctl(cfg, "disarm")         # belt and braces: never report an armed fleet as disarmed
             continue
+        if not controller and state is not None and vis.get("fps", 0) > 0:
+            healthy = True              # Arena Start: the dashboard and the camera are what it starts
+            break
         if vis.get("fps", 0) > 0 and ctl.get("state") == "RUNNING":
             healthy = True
             break
@@ -1111,11 +1169,18 @@ sleep 0.5; sudo -n renice -n -10 -p $(pgrep -f "^python3 -u run_vision.py") >/de
         time.sleep(1.0)
     if not healthy:
         bad("pipeline not healthy yet. What each service says:")
-        for role, name in ((c, "controller"), (v, "vision"), (c, "hub")):
+        for role, name in ((c, "controller"), (v, "vision"), (c, "hub"))[0 if controller else 1:]:
             p = run_on(role, f"tail -n 12 ~/.arena/logs/{name}.log", capture=True, timeout=10)
             print(_c("2", f"--- {name} ({role.target}) ---\n") + p.stdout)
         print("Fix, then `arena stop` and `arena up` again. Alerts: `arena status`.")
         raise SystemExit(1)
+    if not controller:
+        ok(f"camera {vis.get('mode')} at {vis.get('fps')} fps")
+        for a in (state or {}).get("alerts", []):
+            (bad if a["level"] == "error" else warn)(a["text"])
+        print(f"\n  dashboard  {url}\n  no car is linked yet: press INITIALIZE on the dashboard to bring up "
+              "the car WiFi and the controller (manual drive, START)")
+        return
     lat = ((ctl.get("lat_ms") or {}).get("total") or {})
     if ctl.get("state") == "STALLED":
         warn("every service is up, but no pose frames yet: the car and the evader must both be in "
@@ -1142,11 +1207,29 @@ def _ctl(cfg: Config, command: str) -> dict:
 
 
 def cmd_go(args, cfg: Config) -> None:
+    """ARM through the dashboard's START, never around it: the same readiness checks (every
+    car linked, every tag seen, every car inside) and the same run watchdog (park a car past
+    the tape, time cap, pose feed lost). A raw `arm` to the controller skipped all of that."""
     cfg.require_topology()
-    r = _ctl(cfg, "arm")
-    if "error" in r:
-        die(r["error"])
-    ok("ARMED -- the policy is driving. Stop: ./arena halt  (or the dashboard's STOP)")
+    c = cfg.control
+    py = (f"import json,sys,urllib.request,urllib.error\n"
+          f"q=urllib.request.Request('http://127.0.0.1:{cfg.dash_port}/api/arm',data=b'',method='POST',"
+          f"headers={{'X-Arena':'control'}})\n"
+          f"try:\n r=urllib.request.urlopen(q,timeout=10); print(r.status, r.read().decode())\n"
+          f"except urllib.error.HTTPError as e: print(e.code, e.read().decode())\n"
+          f"except OSError as e: print(0, json.dumps({{'error': str(e)}}))\n")
+    p = run_on(c, f"{c.tools_python} -c {shlex.quote(py)}", capture=True, timeout=20)
+    code, _, body = (p.stdout.strip().splitlines() or ["0 {}"])[-1].partition(" ")
+    try:
+        r = json.loads(body)
+    except ValueError:
+        r = {"error": body}
+    if code == "0":
+        die(f"the dashboard (hub) is not answering ({r.get('error')}): `arena up` first")
+    if code != "200":
+        die(r.get("error") or f"START refused ({code})")
+    ok("ARMED -- the policy is driving; the dashboard's run watchdog is on. "
+       "Stop: ./arena halt  (or the dashboard's STOP)")
     if r.get("state") != "RUNNING":
         warn(f"controller state is {r.get('state')}: cars move once pose frames flow")
 
@@ -1405,6 +1488,9 @@ def main(argv=None) -> None:
     p.add_argument("--restart", action="store_true",
                    help="stop the controller and the camera service first, so a changed fleet "
                         "(model / car count) takes effect; the hub keeps running")
+    p.add_argument("--no-cars", action="store_true",
+                   help="dashboard + camera service only (Arena Start, CALIBRATE): no car hotspot, no car "
+                        "links, no controller; a controller already running is left as it is, DISARMED")
     p.set_defaults(fn=cmd_up)
     sub.add_parser("go", help="ARM: the policy drives the cars").set_defaults(fn=cmd_go)
     sub.add_parser("halt", help="DISARM: E-stop every car, keep services running").set_defaults(fn=cmd_halt)

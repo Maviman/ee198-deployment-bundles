@@ -34,8 +34,10 @@ never slow a pose frame or a command.
                                its own at the time cap, when the car leaves the arena, or
                                when the pose feed is lost, so a lost car cannot resume
                                driving by itself when it reappears.
-                           /api/init runs `<--arena-cli> up`: starts whatever is not
-                           running and leaves the cars DISARMED.
+                           /api/init runs `<--arena-cli> up`: brings up the car WiFi
+                           (hotspot), links the cars that answer (a missing one gets a
+                           silent slot and START waits for it) and starts whatever is not
+                           running, cars DISARMED.
     POST /api/fleet        APPLY in the fleet menu, same rules as /api/init: body
                            {"pursuers": N, "model": "models/<name>"} runs `arena fleet
                            --pursuers N --model M`, then `arena up --restart`.
@@ -48,7 +50,8 @@ never slow a pose frame or a command.
     POST /api/scan         CALIBRATE, same rules as /api/init: `<--arena-cli> scan
                            --tune-exposure` (the shortest exposure the light allows,
                            so a moving car's tag does not smear; then the corner fit) (it
-                           disarms first), then `arena up` to restore the camera service.
+                           disarms first), then `arena up --no-cars` to restore the camera
+                           service (no car WiFi; a running controller keeps its cars).
     GET  /api/scan.png     the annotated snapshot of the latest scan.
 """
 
@@ -82,9 +85,9 @@ BUDGET_TOTAL_MS = 100.0
 BUDGET_TOTAL_MS_3CAR = 150.0
 
 
-def budget_total_ms(c) -> float:
-    """The camera->command p95 budget for the model the controller runs (its `n`)."""
-    return BUDGET_TOTAL_MS_3CAR if int((c or {}).get("n") or 1) >= 3 else BUDGET_TOTAL_MS
+def budget_total_ms(n: int) -> float:
+    """The camera->command p95 budget for a session of n cars (Hub.n_cars)."""
+    return BUDGET_TOTAL_MS_3CAR if n >= 3 else BUDGET_TOTAL_MS
 WARN_VISION_P95_MS = 50.0
 WARN_VIS_PCT = 95.0
 WARN_DRIFT_PX = 8.0
@@ -333,27 +336,33 @@ class Hub:
             if c.get("state") == "STALLED":
                 add("error", f"pose feed stalled: {c.get('stall_reason')}; cars E-stopped")
             tot = (c.get("lat_ms") or {}).get("total") or {}
-            if tot.get("p95", 0) > budget_total_ms(c):
+            if tot.get("p95", 0) > budget_total_ms(self.n_cars(c)):
                 add("error", f"camera->command p95 {tot['p95']:.0f} ms is over the "
-                             f"{budget_total_ms(c):.0f} ms budget")
+                             f"{budget_total_ms(self.n_cars(c)):.0f} ms budget")
             if c.get("bad_frames"):
                 add("warn", f"{c['bad_frames']} malformed pose frames skipped")
-            n_model = int(c.get("n") or 1)
+            n_model = self.n_cars(c)
             if len(c.get("cars") or []) < n_model:
                 add("error", f"the model drives {n_model} cars but only {len(c.get('cars') or [])} "
                              "car address(es) are configured: list every car in [fleet] esp")
             for car in c.get("cars", []):
                 if car.get("ack_age_s") is None:
-                    add("error", f"car {car['idx']} ({car['addr']}) has never answered")
+                    add("error", f"{self.car(car['idx'])} ({car['addr']}) has never answered")
                 elif car["ack_age_s"] > 1.0:
-                    add("error", f"car {car['idx']} silent for {car['ack_age_s']:.1f} s")
+                    add("error", f"{self.car(car['idx'])} silent for {car['ack_age_s']:.1f} s")
                 else:
                     if car.get("rtt_ms") and car["rtt_ms"] > WARN_RTT_MS:
-                        add("warn", f"car {car['idx']} radio round trip {car['rtt_ms']:.0f} ms")
+                        add("warn", f"{self.car(car['idx'])} radio round trip {car['rtt_ms']:.0f} ms")
                     if car.get("rssi") is not None and car["rssi"] < WARN_RSSI:
-                        add("warn", f"car {car['idx']} weak WiFi ({car['rssi']} dBm)")
+                        add("warn", f"{self.car(car['idx'])} weak WiFi ({car['rssi']} dBm)")
                     if car.get("slot") is False:
-                        add("error", f"car {car['idx']} finds no command at its CAR_INDEX")
+                        add("error", f"{self.car(car['idx'])} finds no command at its CAR_INDEX")
+            # The camera service tracks its own car count (`--pursuers`): one left over from
+            # another fleet sends frames the controller rejects, which looked like a minor warning.
+            n_vis = sum(1 for x in ((v or {}).get("vehicles") or []) if str(x.get("role", "")).startswith("P"))
+            if n_vis and n_vis != n_model and now - self.rx_at.get("vision", 0) <= 2.0:
+                add("error", f"the camera service tracks {n_vis} car(s) but the controller drives "
+                             f"{n_model}: press APPLY in the fleet menu (restarts both)")
         return out
 
     def state(self, client_local: bool = False) -> dict:
@@ -457,19 +466,21 @@ class Hub:
             seen_ok, seen_txt = bool(veh) and not bad, ", ".join(bad)
         chk("car and evader both seen", seen_ok, seen_txt)
         cars = (c or {}).get("cars") or []
-        n_model = int((c or {}).get("n") or 1)
+        n_model = self.n_cars(c)
         bad_cars = [f"car {x['idx']}" for x in cars
                     if x.get("ack_age_s") is None or x["ack_age_s"] > READY_ACK_S or x.get("slot") is False]
         short = len(cars) < n_model         # a slot with no address: that car would never move
         why = [", ".join(bad_cars) + " silent"] if bad_cars else []
-        if short:
+        if not c_ok:
+            why = [f"no controller yet: INITIALIZE links the {n_model} car(s)"]
+        elif short:
             why.append(f"the model drives {n_model} cars but only {len(cars)} linked "
                        "(list every car in [fleet] esp, CAR_INDEX order)")
         chk("every car link is answering", c_ok and bool(cars) and not bad_cars and not short,
             "; ".join(why) if why else ("" if cars else "no cars linked"))
         p95 = (((c or {}).get("lat_ms") or {}).get("total") or {}).get("p95")
-        chk("camera to command latency within budget", p95 is not None and p95 < budget_total_ms(c),
-            "" if p95 is None else f"p95 {p95:.0f} ms of {budget_total_ms(c):.0f}")
+        chk("camera to command latency within budget", p95 is not None and p95 < budget_total_ms(n_model),
+            "" if p95 is None else f"p95 {p95:.0f} ms of {budget_total_ms(n_model):.0f}")
         errs = [a["text"] for a in self.alerts() if a["level"] == "error"]
         chk("no error alerts", not errs, "; ".join(errs[:3]))
 
@@ -478,7 +489,7 @@ class Hub:
             ex, ey = poses["evader"][0], poses["evader"][1]
             hw, hh = ((v or {}).get("arena") or [0.915, 0.915])[:2]
             many = len(poses["pursuers"]) > 1
-            name = (lambda i: f"car {i} " if many else "")
+            name = (lambda i: f"{self.car(i)} " if many else "")
             outside, outward = [], []
             for i, (qx, qy, qh) in enumerate(poses["pursuers"]):
                 if not (abs(qx) < hw - START_MARGIN_M and abs(qy) < hh - START_MARGIN_M):
@@ -487,7 +498,8 @@ class Hub:
                     outward.append(f"{name(i)}at ({qx:.2f}, {qy:.2f})")
             px, py, h = poses["pursuers"][0]
             chk("car starts inside the arena", not outside,
-                "; ".join(outside) if outside else f"at ({px:.2f}, {py:.2f})")
+                "; ".join(outside) if outside else "; ".join(
+                    f"{name(i)}at ({q[0]:.2f}, {q[1]:.2f})" for i, q in enumerate(poses["pursuers"])))
             # Advisory only (operator's call, 2026-11-18): any start pose is allowed. A car facing
             # out near the tape may drive out first; the run watchdog disarms it at the edge.
             chk("car faces inward if it starts near an edge", not outward,
@@ -510,7 +522,7 @@ class Hub:
         else:
             chk("car and evader poses are flowing", False, "no poses yet")
         return {"ok": all(x["ok"] or x.get("advisory") for x in checks), "checks": checks,
-                "hold_radius": (c or {}).get("hold_radius"), "budget_ms": budget_total_ms(c)}
+                "hold_radius": (c or {}).get("hold_radius"), "budget_ms": budget_total_ms(n_model)}
 
     def arm(self) -> tuple[int, dict]:
         """START: arm only if readiness() is green, then watch the run."""
@@ -540,6 +552,7 @@ class Hub:
         for one car E-stopped all of them, and an E-stop only lets go of the motor: the cars
         still heading for the tape coasted out after it (operator's report, 2026-12-03)."""
         t0, bad_since, reason, parked = time.time(), None, None, set()
+        idle_since = None                # every car parked or with its tag lost (none can move)
         while gen == self._watch_gen:
             time.sleep(0.1)
             now = time.time()
@@ -565,18 +578,31 @@ class Hub:
                         continue
                     r = self._ctl("park", car=i)
                     if "error" in r or i not in (r.get("parked") or []):   # an older controller ignores it
-                        reason = f"car {i} left the arena ({q[0]:.2f}, {q[1]:.2f}) and could not be parked"
+                        reason = f"{self.car(i)} left the arena ({q[0]:.2f}, {q[1]:.2f}) and could not be parked"
                         continue
                     parked.add(i)
                     self.run["parked"] = sorted(parked)
-                    self.event(f"car {i} left the arena ({q[0]:.2f}, {q[1]:.2f}): parked, "
+                    self.event(f"{self.car(i)} left the arena ({q[0]:.2f}, {q[1]:.2f}): parked, "
                                + ("the other cars play on" if len(parked) < len(cars) else "no car left"))
                 if cars and len(parked) == len(cars) and not reason:
                     reason = "every car left the arena"
+                # A car whose tag is lost is stopped by the controller (the others play on); when
+                # no car is left that can move, for longer than a tag blip, the run is over.
+                lost = set(c.get("lost") or [])
+                if cars and lost and len(parked | lost) >= len(cars) and not reason:
+                    idle_since = idle_since or now
+                    if now - idle_since > 2.0:
+                        reason = ("no car left in play: " + ", ".join(
+                            f"{self.car(i)} {'parked' if i in parked else 'tag lost'}" for i in range(len(cars))))
+                else:
+                    idle_since = None
                 if c.get("state") != "RUNNING":
                     bad_since = bad_since or now
                     if now - bad_since > 1.0:
-                        reason = f"pose feed lost ({c.get('stall_reason') or c.get('state')})"
+                        # which tag dropped out: with 3 cars there are four that can
+                        unseen = [x["role"] for x in ((v or {}).get("vehicles") or []) if not x.get("seen")]
+                        reason = (f"pose feed lost ({c.get('stall_reason') or c.get('state')})"
+                                  + (f": {', '.join(unseen)} not seen" if unseen else ""))
                 else:
                     bad_since = None
             if reason:
@@ -616,6 +642,17 @@ class Hub:
         if not (pursuers == "auto" or (pursuers.isdigit() and 1 <= int(pursuers) <= 9)):
             return 400, {"error": f"the car count must be 1-9 or auto, not {pursuers!r}"}
         return self._start_job("fleet", ["--pursuers", pursuers, "--model", model])
+
+    def car(self, i: int) -> str:
+        """Car slot i (CAR_INDEX, 0-based) as the operator sees it: the map's P{i+1} and its tag.
+        Messages said "car 0" for P1 / tag 1, which sends the operator after the wrong car."""
+        tags = (self.fleet or {}).get("tags") or []
+        return f"P{i + 1}" + (f" (tag {tags[i]})" if 0 <= i < len(tags) else "")
+
+    def n_cars(self, c) -> int:
+        """How many cars this session drives: the running controller's model says (its `n`);
+        before a controller reports, the fleet setting, so a 3-car fleet is never judged as 1."""
+        return int((c or {}).get("n") or (self.fleet or {}).get("pursuers") or 1)
 
     def refresh_fleet(self) -> None:
         cli = getattr(self.args, "arena_cli", "")
@@ -722,7 +759,9 @@ class Hub:
     # "{args}" takes the arguments the request supplied (set_fleet)
     JOBS = {"init": ("INITIALIZE", [("up", 150, False)]),
             "bench": ("USE THIS CAR", [("up {args}", 150, False)]),
-            "scan": ("CALIBRATE", [("scan --tune-exposure", 200, False), ("up", 150, True)]),
+            # CALIBRATE needs no car: its `up` only gives the camera back (no car WiFi), and
+            # leaves a controller INITIALIZE started running with its cars
+            "scan": ("CALIBRATE", [("scan --tune-exposure", 200, False), ("up --no-cars", 150, True)]),
             # build ~50 s + upload ~90 s at 115200 baud; `up` afterwards restarts a controller
             # the flash had to stop (a car on the cable), and is a no-op otherwise
             "flash": ("FLASH CAR", [("flash --usb", 420, False), ("up", 150, True)]),

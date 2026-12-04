@@ -162,6 +162,26 @@ def test_frame_extras_are_optional_and_cannot_override_contract_fields():
     assert meta == {"seq": None, "lat": None}
 
 
+def test_partial_frames_send_a_lost_car_as_null_and_go_silent_only_without_the_evader_or_any_car():
+    fb = FrameBuilder(pursuer_ids=[1, 2, 3], evader_id=0, hold_max_age_s=0.25, partial=True)
+    fb.update({1: (0.1, 0.1, 0.0), 2: (0.2, 0.2, 0.0), 3: (0.3, 0.3, 0.0), 0: (0.0, 0.5, 0.0)}, t=10.0)
+    fb.update({1: (0.1, 0.1, 0.0), 3: (0.3, 0.3, 0.0), 0: (0.0, 0.5, 0.0)}, t=10.4)     # tag 2 lost
+    raw = fb.build_frame(10.41)
+    assert json.loads(raw)["pursuers"][1] is None, "no fabricated pose for the lost car"
+    pursuers, _ev, _m = parse_pose_frame_meta(raw, expected_pursuers=3, allow_missing=True)
+    assert pursuers[1] is None and pursuers[0].x == 0.1 and pursuers[2].x == 0.3
+    with pytest.raises(ValueError):                       # only the real-time loop opts in
+        parse_pose_frame(raw, expected_pursuers=3)
+    fb.update({1: (0.1, 0.1, 0.0), 2: (0.2, 0.2, 0.0), 3: (0.3, 0.3, 0.0)}, t=10.8)     # evader lost
+    assert fb.build_frame(10.81) is None
+    fb.update({0: (0.0, 0.5, 0.0)}, t=11.2)                                            # every car lost
+    assert fb.build_frame(11.21) is None
+    # the default (the ROS bridge) keeps the all-or-nothing frame
+    strict = FrameBuilder(pursuer_ids=[1, 2], evader_id=0)
+    strict.update({1: (0.1, 0.1, 0.0), 0: (0.0, 0.5, 0.0)}, t=10.0)
+    assert strict.build_frame(10.01) is None
+
+
 def test_vendored_parser_is_byte_identical_to_the_owner():
     owner = ROOT.parent / "portable_n1_controller" / "pc_controller" / "pose_stream.py"
     if not owner.exists():

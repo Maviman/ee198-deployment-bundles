@@ -15,6 +15,13 @@ must NOT send anything -> the controller's own 0.3 s pose-stall dead-man fires
 an E-stop. Never fabricate stale poses past the cap; a silent stream IS the
 E-stop signal.
 
+Partial frames (``partial=True``, the vision service's fast path, for fleets of
+several pursuers): a PURSUER past the cap is sent as ``null`` instead of
+silencing the whole frame, and the real-time controller stops that one car
+while the others play on (with 3 cars, any of 4 tags dropping out used to
+E-stop the fleet). Still no fabricated pose: the lost car gets no position at
+all. The evader past the cap, or every pursuer past it, still means silence.
+
 Timestamps: staleness is judged against ``now_t`` (the caller's current clock),
 but the frame's ``t`` field is the CAPTURE time of the newest contributing
 detection — per the perception contract, ``t`` feeds velocity
@@ -146,13 +153,14 @@ def load_marker_map(path) -> MarkerMap:
 
 class FrameBuilder:
     def __init__(self, *, pursuer_ids: Sequence[int], evader_id: int,
-                 hold_max_age_s: float = 0.25) -> None:
+                 hold_max_age_s: float = 0.25, partial: bool = False) -> None:
         ids = [int(i) for i in pursuer_ids] + [int(evader_id)]
         if len(set(ids)) != len(ids):
             raise ValueError(f"duplicate vehicle ids: {ids}")
         self.pursuer_ids = [int(i) for i in pursuer_ids]
         self.evader_id = int(evader_id)
         self.hold_max_age_s = float(hold_max_age_s)
+        self.partial = bool(partial)
         self._last: dict[int, TimedPose] = {}
 
     @property
@@ -180,20 +188,26 @@ class FrameBuilder:
     def build_frame(self, now_t: float, extra: Mapping[str, object] | None = None) -> str | None:
         """One UDP-ready JSON frame, or None if any tracked vehicle is stale
         (in which case the caller must send NOTHING — see module docstring).
+        With ``partial``, a stale pursuer is ``null`` instead, and None only when
+        the evader, or every pursuer, is stale.
 
         ``extra`` adds optional keys after the contract fields (the fast path
         sends ``seq`` and ``lat``, see portable_n1_controller's pose_stream).
         It can never override ``t``/``pursuers``/``evader``."""
-        poses: list[TimedPose] = []
+        poses: list[TimedPose | None] = []
         for vid in self.tracked_ids:
             last = self._last.get(vid)
             if last is None or (now_t - last.t) > self.hold_max_age_s:
-                return None
+                if not self.partial or vid == self.evader_id:
+                    return None
+                last = None
             poses.append(last)
-        capture_t = max(p.t for p in poses)
+        if all(p is None for p in poses[:-1]):
+            return None
+        capture_t = max(p.t for p in poses if p is not None)
         payload = {
             "t": capture_t,
-            "pursuers": [{"x": p.x, "y": p.y, "heading": p.heading} for p in poses[:-1]],
+            "pursuers": [None if p is None else {"x": p.x, "y": p.y, "heading": p.heading} for p in poses[:-1]],
             "evader": {"x": poses[-1].x, "y": poses[-1].y, "heading": poses[-1].heading},
         }
         if extra:

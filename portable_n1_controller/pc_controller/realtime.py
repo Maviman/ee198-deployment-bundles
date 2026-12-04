@@ -40,6 +40,7 @@ import time
 
 import numpy as np
 
+from controller_runtime.pose_types import VehiclePose
 from pc_controller.pose_stream import UdpPoseSource
 
 
@@ -174,6 +175,8 @@ class ControlPort:
             pass
 
 
+BLIND_RECOVER_TICKS = 2       # ticks a car whose tag came back stays stopped: its first pose after the
+                              # gap makes a one-step velocity spike, gone by the second tick
 MANUAL_DEADMAN_S = 0.3        # manual drive stops this long after the last "manual" command
 MANUAL_PERIOD_S = 0.05        # manual commands go to the car at 20 Hz, poses or not
 MANUAL_REARM_S = 0.5          # after STOP / manual_off, "manual" is refused this long: the page that was
@@ -200,7 +203,7 @@ def run_realtime(loop, link, *, pose_port: int, tick_hz: float = 10.0, stall_s: 
     every car's |throttle| after the policy (a slower fleet without touching the cars'
     firmware); None leaves it as the model sends it."""
     n = loop.policy.num_pursuers
-    source = UdpPoseSource(pose_port, expected_pursuers=n)
+    source = UdpPoseSource(pose_port, expected_pursuers=n, allow_missing=True)
     tel = Telemetry(telemetry)
     ctl = ControlPort(control_port)
     capture_radius = float(getattr(loop, "capture_radius", 0.0))
@@ -223,6 +226,12 @@ def run_realtime(loop, link, *, pose_port: int, tick_hz: float = 10.0, stall_s: 
     stall_reason = ""
     manual = None                        # {"car", "thr", "steer", "until"} while driven by hand
     parked: set[int] = set()             # cars stopped for the rest of the run (left the arena)
+    # One car's tag lost (vision's partial frames send that pursuer as null): that car stops at
+    # its last pose and the others play on. Only the evader lost, or every car, stalls the fleet.
+    last_seen: list[VehiclePose | None] = [None] * n
+    lost: set[int] = set()               # cars whose tag is lost in the newest frame
+    blind = [0] * n                      # ticks each car stays stopped (lost, or just back)
+    waiting_for = ""                     # a car never seen yet: why no tick runs
     last_manual_send = 0.0
     manual_refused_until = 0.0           # a STOP / manual_off just ended manual drive (MANUAL_REARM_S)
     log(f"listening for pose frames on UDP :{pose_port}; tick {tick_hz:g} Hz; "
@@ -267,6 +276,7 @@ def run_realtime(loop, link, *, pose_port: int, tick_hz: float = 10.0, stall_s: 
             "manual": None if manual is None else {"car": manual["car"],
                                                    "cmd": [round(manual["thr"], 3), round(manual["steer"], 3)]},
             "parked": sorted(parked), "throttle_limit": throttle_limit,
+            "lost": sorted(i for i in range(n) if blind[i] or i in lost),
         })
 
     def estop(reason: str) -> None:
@@ -374,10 +384,16 @@ def run_realtime(loop, link, *, pose_port: int, tick_hz: float = 10.0, stall_s: 
             now = time.perf_counter()
 
             if got is None:
-                if now - last_good > stall_s and state != "STALLED":
+                if now - last_good > stall_s:
                     frames_arriving = last_arrival is not None and now - last_arrival < stall_s
-                    stall_reason = ("pose frames arriving but too old (perception latency over budget)"
-                                    if frames_arriving else "no pose frames")
+                    reason = (f"pose frames arriving, but {waiting_for}" if frames_arriving and waiting_for
+                              else "pose frames arriving but too old (perception latency over budget)"
+                              if frames_arriving else "no pose frames")
+                    if state == "STALLED" and reason != stall_reason:
+                        stall_reason = reason     # e.g. frames came, but one car was never seen: say so
+                        log(f"pose feed still stalled: {reason}")
+                if now - last_good > stall_s and state != "STALLED":
+                    stall_reason = reason
                     log(f"POSE FEED STALLED >{stall_s:.1f}s ({stall_reason}) -> E-stop, waiting")
                     if manual is None:            # manual drive needs no poses
                         estop("stall")
@@ -402,6 +418,29 @@ def run_realtime(loop, link, *, pose_port: int, tick_hz: float = 10.0, stall_s: 
             if vis_lat is not None and vis_lat > max_pose_age_s:
                 late += 1
                 continue                  # never act on a stale pose; the stall timer runs on
+            missing = [i for i, p in enumerate(pursuers) if p is None]
+            if len(missing) == n:
+                continue                  # no car seen at all: the stall timer runs on (fleet E-stop)
+            never = [i for i in missing if last_seen[i] is None]
+            if never:
+                waiting_for = ", ".join(f"P{i + 1}" for i in never) + " not seen yet"
+                continue                  # nothing to hold that car at; the stall timer runs on
+            waiting_for = ""
+            for i, p in enumerate(pursuers):
+                if p is not None:
+                    last_seen[i] = p
+            if set(missing) != lost:
+                for i in sorted(set(missing) - lost):
+                    log(f"car {i} (P{i + 1}) tag LOST -> that car stops at its last pose"
+                        + ("; the other cars play on" if len(missing) < n else ""))
+                for i in sorted(lost - set(missing)):
+                    log(f"car {i} (P{i + 1}) tag back: drives again after {BLIND_RECOVER_TICKS} ticks")
+                lost = set(missing)
+            if missing:
+                # the policy sees the lost car standing at its last pose (its speed reads 0)
+                pursuers = [p if p is not None else VehiclePose(last_seen[i].x, last_seen[i].y,
+                                                                last_seen[i].heading, evader.timestamp_s)
+                            for i, p in enumerate(pursuers)]
             last_good = now
             if state == "STALLED":
                 log("pose feed recovered, re-armed" if armed else "pose feed recovered (disarmed)")
@@ -415,12 +454,19 @@ def run_realtime(loop, link, *, pose_port: int, tick_hz: float = 10.0, stall_s: 
             action = loop.tick(pursuer_poses=pursuers, evader_pose=evader)
             if hold is not None:
                 action = hold.apply(action, pursuers, evader, log)
-            if throttle_limit is not None or parked:
+            for i in lost:
+                blind[i] = BLIND_RECOVER_TICKS
+            if throttle_limit is not None or parked or any(blind):
                 action = np.array(action, dtype=float)          # a copy: the loop may keep its own
                 if throttle_limit is not None:
                     action[0::2] = np.clip(action[0::2], -throttle_limit, throttle_limit)
                 for i in parked:
                     action[2 * i:2 * i + 2] = 0.0
+                for i in range(n):
+                    if blind[i]:
+                        action[2 * i:2 * i + 2] = 0.0
+                        if i not in lost:
+                            blind[i] -= 1
             t_done = time.perf_counter()
             if link is not None and manual is None:
                 if armed:

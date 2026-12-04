@@ -177,7 +177,7 @@
     </section>
     <section class="panel">
       <h2>Cars</h2>
-      <div class="tablewrap"><table><thead><tr><th>#</th><th>address</th><th>throttle</th><th>steer</th><th>rtt</th><th>rssi</th><th></th></tr></thead>
+      <div class="tablewrap"><table><thead><tr><th>car</th><th>address</th><th>throttle</th><th>steer</th><th>rtt</th><th>rssi</th><th></th></tr></thead>
         <tbody id="cars"></tbody></table></div>
     </section>
     <section class="panel">
@@ -472,7 +472,7 @@ function renderBench(canCtl, armedNow, job) {
     benchSig = sig;
     const keep = $("benchboard").value;
     $("benchboard").innerHTML = b.boards.map((x) => `<option value="${x.port}">`
-      + (x.car == null ? "car ?" : `car ${x.car}` + (tags[x.car] != null ? ` · tag ${tags[x.car]}` : ""))
+      + (x.car == null ? "car ?" : `P${x.car + 1}` + (tags[x.car] != null ? ` · tag ${tags[x.car]}` : ""))
       + ` (board ${boardId(x.port)})` + (x.in_use ? " - driving" : "") + "</option>").join("");
     const using = b.boards.find((x) => x.in_use);
     $("benchboard").value = benchPicked && b.boards.some((x) => x.port === keep) ? keep
@@ -629,7 +629,9 @@ function drawMap() {
     const slot = /^P(\d+)$/.exec(veh.role || "");
     const role = carRoles && slot ? String(carRoles[+slot[1] - 1] || "").toUpperCase() : "";
     const held = !!(c && c.hold && slot && c.hold[+slot[1] - 1]);
-    cars.push({ x: veh.x, y: veh.y, h: veh.h, label: (role ? `${veh.role} ${role}` : veh.role) + (held ? " HOLD" : ""),
+    const parked = !!(c && slot && (c.parked || []).includes(+slot[1] - 1));
+    cars.push({ x: veh.x, y: veh.y, h: veh.h, label: (role ? `${veh.role} ${role}` : veh.role) + (held ? " HOLD" : "")
+                  + (parked ? " PARKED" : ""),
                 ev: veh.role === "EVADER", seen: veh.seen, color: ROLE_COLORS[role] });
   }
   const ringR = c && (c.hold_radius || c.capture_radius);
@@ -716,7 +718,7 @@ function render() {
   $("manualbtn").title = !canCtl ? "MANUAL DRIVE only works from a browser on the control Orin itself"
     : armedNow ? "the policy is driving (ARMED): press STOP first"
     : !(c && fresh("control")) ? "the controller is not running (INITIALIZE)"
-    : `Drive car ${+$("mcar").value || 0} by hand with W A S D. Click again (or STOP) to end.`;
+    : `Drive P${(+$("mcar").value || 0) + 1} by hand with W A S D. Click again (or STOP) to end.`;
   // The car picker: every car the controller has, the one on the USB cable (or else the first
   // that answers) picked until the operator picks one. Rebuilt only when the list changes, so
   // an open menu is not yanked away by the next telemetry update.
@@ -726,17 +728,20 @@ function render() {
     mcarSig = sig;
     const keep = $("mcar").value;
     const tags = (S.fleet && S.fleet.tags) || [];
-    $("mcar").innerHTML = mcars.map((x) => `<option value="${x.idx}">car ${x.idx}`
+    $("mcar").innerHTML = mcars.map((x) => `<option value="${x.idx}">P${x.idx + 1}`
       + (tags[x.idx] != null ? ` · tag ${tags[x.idx]}` : "")
       + (String(x.addr).startsWith("serial:") ? " (USB cable)" : "")
       + (x.ack_age_s != null && x.ack_age_s < 1 ? "" : " (silent)") + "</option>").join("");
     const live = mcars.filter((x) => x.ack_age_s != null && x.ack_age_s < 1);
     const best = live.find((x) => String(x.addr).startsWith("serial:")) || live[0];
-    $("mcar").value = mcarPicked && mcars.some((x) => String(x.idx) === keep) ? keep : String(best ? best.idx : 0);
+    // While driving by hand the car never changes under the operator's keys: one car's ACK going
+    // stale for a moment rebuilds this list, and with 3 cars that handed W to another car.
+    $("mcar").value = (manualOn || mcarPicked) && mcars.some((x) => String(x.idx) === keep) ? keep
+      : String(best ? best.idx : 0);
   }
   $("mcar").disabled = manualOn;
   const mc = c && c.manual;
-  $("manualsub").textContent = mc ? `controller: car ${mc.car} driven by hand, cmd [${mc.cmd.join(", ")}]`
+  $("manualsub").textContent = mc ? `controller: P${mc.car + 1} driven by hand, cmd [${mc.cmd.join(", ")}]`
     : manualOn ? "waiting for the controller…" : "";
   $("fleetapply").disabled = !(canCtl && S.can_init) || armedNow || !!job.running || !$("fleetmodel").value;
   $("fleetapply").textContent = job.running && job.kind === "fleet" ? "APPLYING…" : "APPLY";
@@ -760,7 +765,11 @@ function render() {
   $("readysub").textContent = armedNow ? "ARMED" : rd.ok ? "all green" : "not ready";
   $("readysub").className = "sub " + (armedNow ? "ok" : rd.ok ? "ok" : "warn");
   $("runinfo").textContent = armedNow
-    ? `Running: stops by itself after ${run.cap_s} s (${Math.ceil(run.remaining_s ?? 0)} s left), if the car leaves the arena, or if the pose feed is lost. STOP ends it at once.`
+    ? `Running: stops by itself after ${run.cap_s} s (${Math.ceil(run.remaining_s ?? 0)} s left), `
+      + ((c && c.n > 1) ? `when every car has left the arena (a car that leaves is PARKED, the others play on)`
+         + ((run.parked || []).length ? `; parked now: ${run.parked.map((i) => "P" + (i + 1)).join(", ")} (still powered: do not grab it while the others run)` : "")
+         : "if the car leaves the arena")
+      + `, or if the pose feed is lost. STOP ends it at once.`
     : (run.halt_reason ? `Last run ended: ${run.halt_reason}.` : "")
       + (rd.hold_radius ? ` Hold zone ${rd.hold_radius} m: the car stands still inside it and keeps tracking.`
          : c ? " Hold zone is OFF: the car keeps driving at any distance from the evader." : "")
@@ -797,8 +806,8 @@ function render() {
   const vis = c && c.lat_ms && c.lat_ms.vision && c.lat_ms.vision.p50;
   const ctl = c && c.lat_ms && c.lat_ms.control && c.lat_ms.control.p50;
   const rtts = ((c && c.cars) || []).map((x) => x.rtt_ms).filter((x) => x != null);
-  const radio = rtts.length ? rtts.reduce((a, b) => a + b, 0) / rtts.length / 2 : null;
-  const parts = [["camera → pose sent", vis, COLORS.vision], ["controller", ctl, COLORS.control], ["radio (½ RTT)", radio, COLORS.radio]];
+  const radio = rtts.length ? Math.max(...rtts) / 2 : null;       // the slowest car's link, not a mean of three
+  const parts = [["camera → pose sent", vis, COLORS.vision], ["controller", ctl, COLORS.control], ["radio (½ RTT, slowest car)", radio, COLORS.radio]];
   const budget = (S.ready && S.ready.budget_ms) || 100;     // the hub's: 150 ms for a 3-car model
   const scale = budget * 1.2;
   $("latbar").innerHTML = parts.map(([_, x, col]) => x == null ? "" : `<div style="width:${(100 * x) / scale}%;background:${col}"></div>`).join("")
@@ -812,7 +821,10 @@ function render() {
     const thr = cmd[2 * car.idx], str = cmd[2 * car.idx + 1];
     const bar = (x) => x == null ? "–" : `<span class="cmdbar"><b style="${x >= 0 ? `left:50%;width:${50 * x}%` : `right:50%;width:${-50 * x}%`}"></b></span> ${x.toFixed(2)}`;
     const ok = car.ack_age_s != null && car.ack_age_s < 1;
-    return `<tr><td>${car.idx}</td><td>${car.addr}</td><td>${bar(thr)}</td><td>${bar(str)}</td>
+    const tag = ((S.fleet && S.fleet.tags) || [])[car.idx];
+    const parked = (c.parked || []).includes(car.idx), lost = (c.lost || []).includes(car.idx);
+    return `<tr><td>P${car.idx + 1}${tag != null ? ` · tag ${tag}` : ""}${parked ? ` <b class="warn">PARKED</b>`
+      : lost ? ` <b class="warn">TAG LOST: stopped</b>` : ""}</td><td>${car.addr}</td><td>${bar(thr)}</td><td>${bar(str)}</td>
       <td class="${car.rtt_ms > 40 ? "warn" : ""}">${ms(car.rtt_ms)}</td>
       <td class="${car.rssi < -75 ? "warn" : ""}">${car.rssi ?? "–"}</td>
       <td class="${ok ? "ok" : "err"}">${ok ? "●" : "no ack"}</td></tr>`;

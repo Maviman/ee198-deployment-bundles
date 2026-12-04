@@ -32,6 +32,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from pc_controller.esp_link import EspLink  # noqa: E402
+from pc_controller.loops import make_loop  # noqa: E402
 from pc_controller.portable_loop import PortableLoop  # noqa: E402
 from pc_controller import realtime  # noqa: E402
 from pc_controller.realtime import run_realtime  # noqa: E402
@@ -87,18 +88,21 @@ class SerialCar:
 
 class Harness:
     def __init__(self, *, start_disarmed=False, max_pose_age_s=0.15, transport="udp",
-                 hold_radius=None, throttle_limit=None) -> None:
+                 hold_radius=None, throttle_limit=None, model=None) -> None:
         self.transport = transport
         self.hold_radius = hold_radius
         self.throttle_limit = throttle_limit
         self.pose_port, self.ctl_port = free_port(), free_port()
         self.car = SerialCar() if transport == "serial" else Car()
-        self.loop = PortableLoop(str(ROOT / "models" / "n1_catch"))
+        # `model`: a fleet model (3 cars); self.car is car 0 and sees every car's command
+        self.loop = make_loop(str(ROOT / "models" / model)) if model else PortableLoop(str(ROOT / "models" / "n1_catch"))
+        self.n = self.loop.policy.num_pursuers
         if transport == "serial":
             self.link = EspLink([SerialTarget(self.car.path)])
             self.link.wait_ready()          # the board proves its CAR_INDEX before anything is driven
         else:
-            self.link = EspLink([("127.0.0.1", self.car.port)])
+            self.link = EspLink([("127.0.0.1", self.car.port)]
+                                + [("127.0.0.1", free_port()) for _ in range(self.n - 1)])
         self.logs: list[str] = []
         self.halt = threading.Event()
         self.thread = threading.Thread(target=self._run, args=(start_disarmed, max_pose_age_s), daemon=True)
@@ -116,16 +120,21 @@ class Harness:
         except OSError:
             pass
 
-    def frame(self, t: float, lat: float = 0.005, raw: bytes | None = None, poses=None) -> None:
-        """``poses`` = ((px, py, heading), (ex, ey, heading)) fixes both vehicles."""
+    def frame(self, t: float, lat: float = 0.005, raw: bytes | None = None, poses=None, pursuers=None) -> None:
+        """``poses`` = ((px, py, heading), (ex, ey, heading)) fixes both vehicles; ``pursuers``
+        = every pursuer's (x, y, heading), or None for one whose tag is lost (partial frames)."""
         self.seq += 1
         if poses is not None:
             (px, py, ph), (ex, ey, eh) = poses
             pursuer, evader = {"x": px, "y": py, "heading": ph}, {"x": ex, "y": ey, "heading": eh}
         else:
             pursuer, evader = {"x": -0.5 + 0.1 * t, "y": 0.0, "heading": 0.0}, {"x": 0.5, "y": 0.2, "heading": 1.0}
+        if pursuers is not None:
+            pursuer = None
+            fleet = [None if q is None else {"x": q[0], "y": q[1], "heading": q[2]} for q in pursuers]
         payload = raw or json.dumps({
-            "t": t, "pursuers": [pursuer], "evader": evader, "seq": self.seq, "lat": lat}).encode()
+            "t": t, "pursuers": fleet if pursuers is not None else [pursuer], "evader": evader,
+            "seq": self.seq, "lat": lat}).encode()
         self.tx.sendto(payload, ("127.0.0.1", self.pose_port))
 
     def stream(self, seconds: float, fps: float = 30.0, **kw) -> None:
@@ -373,3 +382,39 @@ def test_a_late_command_cannot_overtake_manual_off(harness):
     assert h.command("manual", thr=0.6, steer=0.0)["manual"] is False
     time.sleep(0.15)
     assert h.car.packets[-1][1]["estop"]
+
+
+def test_with_three_cars_a_lost_tag_stops_only_that_car_and_the_others_play_on():
+    """Vision sends a lost car's pose as null (partial frames). Before, any of the four tags
+    dropping out silenced the frame and E-stopped all three cars; now only that car stops."""
+    h = Harness(model="rc16_hive_b")
+    try:
+        cars = [(-0.6, -0.6, 0.5), (0.0, -0.7, 1.2), (0.6, -0.6, 2.0)]
+        h.stream(0.8, pursuers=cars)
+        t_lost = time.perf_counter()
+        h.stream(0.8, pursuers=[cars[0], None, cars[2]])           # P2's tag lost
+        during = [p for t, p in h.car.packets if t > t_lost + 0.2]
+        assert during and not any(p["estop"] for p in during), "one lost tag must not E-stop the fleet"
+        assert all(p["cmd"][1] == [0.0, 0.0] for p in during), "the lost car itself stops"
+        assert any(p["cmd"][0] != [0.0, 0.0] or p["cmd"][2] != [0.0, 0.0] for p in during), \
+            "the other cars play on"
+        assert any("P2) tag LOST" in line for line in h.logs)
+        h.stream(0.6, pursuers=cars)
+        assert any("P2) tag back" in line for line in h.logs)
+        # the evader lost, or every car: no frame at all, the old fleet-wide stall
+        t_all = time.perf_counter()
+        h.stream(0.6, pursuers=[None, None, None])
+        assert any(p["estop"] for t, p in h.car.packets if t > t_all)
+        assert any("POSE FEED STALLED" in line for line in h.logs)
+    finally:
+        h.close()
+
+
+def test_a_car_never_seen_holds_the_fleet_and_says_which():
+    h = Harness(model="rc16_hive_b")
+    try:
+        h.stream(0.7, pursuers=[(-0.6, -0.6, 0.5), None, (0.6, -0.6, 2.0)])
+        assert not any(not p["estop"] for _t, p in h.car.packets), "nothing drives before every car was seen"
+        assert any("P2 not seen yet" in line for line in h.logs)
+    finally:
+        h.close()

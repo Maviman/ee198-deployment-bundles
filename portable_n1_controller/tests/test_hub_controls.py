@@ -14,6 +14,7 @@ import json
 import os
 import socket
 import stat
+import sys
 import threading
 import time
 import types
@@ -41,6 +42,8 @@ class FakeController:
         self.cmds: list[str] = []
         self.msgs: list[dict] = []
         self.armed = False
+        self.parked: list[int] = []
+        self.knows_park = True            # False = a controller from before "park" existed
         self.alive = True
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -54,11 +57,15 @@ class FakeController:
             cmd = msg["cmd"]
             self.cmds.append(cmd)
             self.msgs.append(msg)
-            if cmd == "arm":
-                self.armed = True
-            elif cmd == "disarm":
-                self.armed = False
-            self.sock.sendto(json.dumps({"armed": self.armed, "state": "RUNNING", "ticks": 1}).encode(), addr)
+            if cmd in ("arm", "disarm"):
+                self.armed = cmd == "arm"
+                self.parked = []
+            elif cmd == "park" and self.knows_park:
+                self.parked = sorted(set(self.parked) | {int(msg["car"])})
+            reply = {"armed": self.armed, "state": "RUNNING", "ticks": 1}
+            if self.knows_park:
+                reply["parked"] = self.parked
+            self.sock.sendto(json.dumps(reply).encode(), addr)
 
 
 def healthy():
@@ -207,6 +214,36 @@ def test_watchdog_disarms_when_the_car_leaves_the_arena(rig):
     time.sleep(0.6)
     assert "disarm" in r.fc.cmds
     assert "left the arena" in r.state()["run"]["halt_reason"]
+
+
+def test_with_three_cars_one_leaving_the_arena_is_parked_and_the_others_play_on(rig):
+    r = rig()
+    three_cars(r)
+    time.sleep(0.3)
+    assert r.post("/api/arm")[0] == 200
+    time.sleep(0.4)
+    r.control["poses"]["pursuers"][2] = [0.2, 1.30, 1.57]          # car 2 crossed the top tape
+    time.sleep(0.6)
+    assert {"cmd": "park", "car": 2} in r.fc.msgs and "disarm" not in r.fc.cmds, \
+        "one car out must stop that car, not end everyone's run"
+    assert r.state()["run"]["parked"] == [2]
+    assert any("car 2 left the arena" in e for _t, e in r.state()["events"])
+    r.control["poses"]["pursuers"][0] = [-1.30, 0.0, 3.1]
+    r.control["poses"]["pursuers"][1] = [0.0, -1.30, -1.57]
+    time.sleep(0.6)
+    assert "disarm" in r.fc.cmds and r.state()["run"]["halt_reason"] == "every car left the arena"
+
+
+def test_a_controller_that_does_not_confirm_the_park_ends_the_run(rig):
+    r = rig()
+    r.fc.knows_park = False
+    three_cars(r)
+    time.sleep(0.3)
+    assert r.post("/api/arm")[0] == 200
+    time.sleep(0.4)
+    r.control["poses"]["pursuers"][2] = [0.2, 1.30, 1.57]
+    time.sleep(0.6)
+    assert "disarm" in r.fc.cmds and "could not be parked" in r.state()["run"]["halt_reason"]
 
 
 def test_watchdog_ends_the_run_when_the_pose_feed_is_lost_rather_than_resuming(rig):
@@ -567,6 +604,208 @@ def test_a_controller_refusal_comes_back_as_409(rig, monkeypatch):
     code, body = r.post("/api/manual", data={"thr": 1})
     assert code == 409 and "ARMED" in body["error"]
 
+
+
+def test_a_three_car_model_gets_a_150_ms_latency_budget_and_one_car_keeps_100(rig):
+    r = rig()
+    r.control["lat_ms"]["total"].update(p95=130.0)
+    time.sleep(0.3)
+    assert "camera to command latency within budget" in r.failing()
+    assert r.hub.readiness()["budget_ms"] == 100.0
+    r.control["n"] = 3
+    time.sleep(0.3)
+    assert "camera to command latency within budget" not in r.failing()
+    assert r.hub.readiness()["budget_ms"] == 150.0 and not any("budget" in a["text"] for a in r.hub.alerts())
+    r.control["lat_ms"]["total"].update(p95=160.0)
+    time.sleep(0.3)
+    assert "camera to command latency within budget" in r.failing()
+    assert any("over the 150 ms budget" in a["text"] for a in r.hub.alerts())
+
+
+def three_cars(r):
+    """Make the rig's controller a 3-car model with every car linked and inside the arena."""
+    r.control.update(n=3, cmd=[1.0, 0.0, 1.0, 0.0, 1.0, 0.0], hold=[False] * 3,
+                     cars=[{"idx": i, "addr": f"ble:hive-car{i}", "rtt_ms": 16.0, "ack_age_s": 0.05, "slot": True}
+                           for i in range(3)])
+    r.control["poses"].update(pursuers=[[0.1, -0.2, 1.5708], [-0.3, -0.3, 1.5708], [0.4, -0.4, 1.5708]])
+
+
+def test_three_linked_cars_inside_the_arena_are_ready(rig):
+    r = rig()
+    three_cars(r)
+    time.sleep(0.3)
+    assert r.hub.readiness()["ok"], r.failing()
+
+
+def test_a_three_car_model_with_one_car_address_blocks_start(rig):
+    r = rig()
+    three_cars(r)
+    r.control["cars"] = r.control["cars"][:1]
+    time.sleep(0.3)
+    chk = next(c for c in r.hub.readiness()["checks"] if c["name"] == "every car link is answering")
+    assert chk["ok"] is False and "drives 3 cars but only 1 linked" in chk["detail"]
+    assert any("only 1 car address" in a["text"] for a in r.hub.alerts())
+    code, body = r.post("/api/arm")
+    assert code == 409 and "arm" not in r.fc.cmds
+
+
+def test_any_of_three_cars_outside_the_arena_blocks_start(rig):
+    r = rig()
+    three_cars(r)
+    r.control["poses"]["pursuers"][2] = [0.88, 0.0, 1.5708]
+    time.sleep(0.3)
+    chk = next(c for c in r.hub.readiness()["checks"] if c["name"] == "car starts inside the arena")
+    assert chk["ok"] is False and "car 2" in chk["detail"]
+
+
+def test_a_three_car_play_steering_away_from_the_evader_is_shown_but_does_not_block(rig):
+    r = rig()
+    three_cars(r)
+    r.control["cmd"] = [1.0, -1.0, 1.0, 0.0, 1.0, 0.0]       # evader up-left, car 0 steers right
+    time.sleep(0.3)
+    rd = r.hub.readiness()
+    chk = next(c for c in rd["checks"] if c["name"].startswith("steering sign"))
+    assert chk["ok"] is False and chk["advisory"] is True and "not blocking" in chk["detail"]
+    assert rd["ok"] is True
+
+
+def test_arena_up_drives_the_first_n_cars_of_the_fleet_list(capsys, monkeypatch):
+    spec = importlib.util.spec_from_file_location("arena_cli", ROOT.parent / "deploy" / "arena.py")
+    cli = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "arena_cli", cli)     # its dataclasses look themselves up there
+    spec.loader.exec_module(cli)
+    three = "ble:hive-car0, ble:hive-car1,ble:hive-car2"
+    assert cli.fleet_esp(three, 1) == "ble:hive-car0"
+    assert cli.fleet_esp(three, 3) == "ble:hive-car0,ble:hive-car1,ble:hive-car2"
+    assert cli.fleet_esp("auto", 3) == "auto"
+    assert "warn" not in capsys.readouterr().out
+    assert cli.fleet_esp("ble:hive-car0", 3) == "ble:hive-car0"
+    assert "[1, 2] have no address" in capsys.readouterr().out
+
+
+def _arena_cli(monkeypatch):
+    spec = importlib.util.spec_from_file_location("arena_cli", ROOT.parent / "deploy" / "arena.py")
+    cli = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "arena_cli", cli)
+    spec.loader.exec_module(cli)
+    return cli
+
+
+def test_the_cars_on_the_hotspot_are_found_by_index_and_a_late_car_keeps_its_last_address(
+        monkeypatch, tmp_path, capsys):
+    cli = _arena_cli(monkeypatch)
+    cache, t = tmp_path / "cars.json", [0.0]
+
+    def clock():
+        t[0] += 1.0
+        return t[0]
+    answers = [{2: {"ip": "10.43.0.12", "car": 2}}, {0: {"ip": "10.43.0.10", "car": 0}, 1: {"ip": "10.43.0.11", "car": 1}}]
+    disc = lambda timeout_s: answers.pop(0) if answers else {}       # noqa: E731
+    assert cli.hotspot_cars(3, 10.0, disc, cache, clock) == "10.43.0.10:8888,10.43.0.11:8888,10.43.0.12:8888"
+    # next session car 1 is still booting: it keeps its address and START waits for its ACKs
+    disc = lambda timeout_s: {0: {"ip": "10.43.0.10", "car": 0}, 2: {"ip": "10.43.0.12", "car": 2}}  # noqa: E731
+    assert cli.hotspot_cars(3, 3.0, disc, cache, clock) == "10.43.0.10:8888,10.43.0.11:8888,10.43.0.12:8888"
+    assert "car 1 not answering yet" in capsys.readouterr().out
+
+
+def test_a_car_never_seen_on_the_hotspot_or_two_on_one_index_stop_arena_up(monkeypatch, tmp_path):
+    cli = _arena_cli(monkeypatch)
+    t = [0.0]
+
+    def clock():
+        t[0] += 1.0
+        return t[0]
+    with pytest.raises(SystemExit):
+        cli.hotspot_cars(3, 3.0, lambda timeout_s: {0: {"ip": "10.43.0.10", "car": 0}}, tmp_path / "c.json", clock)
+    dup = {-1: [{"ip": "10.43.0.10", "car": 1}, {"ip": "10.43.0.11", "car": 1}]}
+    with pytest.raises(SystemExit):
+        cli.hotspot_cars(3, 3.0, lambda timeout_s: dict(dup), tmp_path / "c.json", clock)
+
+
+def test_the_bench_drives_the_car_on_usb_in_the_slot_of_its_own_index(monkeypatch, tmp_path):
+    cli = _arena_cli(monkeypatch)
+    cache = tmp_path / "cars.json"
+    cache.write_text('{"0": "10.43.0.169", "2": "10.43.0.135"}')
+    monkeypatch.setattr(cli, "HOTSPOT_CARS", cache)
+    monkeypatch.setattr(cli, "usb_esp_ports", lambda: ["/dev/serial/by-id/board-b"])
+    probe = types.SimpleNamespace(stdout='{"car":1,"fw":"x"}\n', returncode=0)
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: probe)
+    cfg = types.SimpleNamespace(control=types.SimpleNamespace(local=True, python="python3"))
+    assert cli.usb_bench_esp(cfg, 3, {}) == \
+        "10.43.0.169:8888,serial:/dev/serial/by-id/board-b,10.43.0.135:8888"
+    cache.unlink()                                         # no hotspot history: still one address per slot
+    esp = cli.usb_bench_esp(cfg, 3, {})
+    assert esp == "127.0.0.1:8900,serial:/dev/serial/by-id/board-b,127.0.0.1:8902"
+    sys.path.insert(0, str(ROOT))
+    from pc_controller.esp_link import parse_targets
+    assert len(parse_targets(esp)) == 3                    # the controller accepts it (no duplicates)
+    monkeypatch.setattr(cli, "usb_esp_ports", lambda: [])
+    with pytest.raises(SystemExit):                        # no board, or two: refuse, never guess
+        cli.usb_bench_esp(cfg, 3, {})
+    monkeypatch.setattr(cli, "usb_esp_ports", lambda: ["/dev/serial/by-id/board-b"])
+    probe.stdout = '{"car":4}\n'
+    with pytest.raises(SystemExit):                        # an index the model has no slot for
+        cli.usb_bench_esp(cfg, 3, {})
+
+
+def _wait_job(r):
+    for _ in range(50):
+        job = r.state()["init"]
+        if not job["running"]:
+            return job
+        time.sleep(0.1)
+    return job
+
+
+def test_the_bench_switches_to_a_single_board_by_itself_and_lets_the_operator_pick_among_several(
+        rig, tmp_path, monkeypatch):
+    log = tmp_path / "calls"
+    cli = script(tmp_path, f'echo "$@" >> {log}; echo "$1 ok"; exit 0\n')
+    r = rig(arena_cli=cli)
+    r.hub.fleet = {"esp": "usb", "tags": [1, 2, 3]}
+    boards = ["/dev/serial/by-id/usb-Silicon_Labs_CP2102N_aaaa1111-if00-port0"]
+    monkeypatch.setattr(hubmod, "usb_esp_ports", lambda: list(boards))
+    monkeypatch.setattr(hubmod, "probe_board", lambda path: 0 if "aaaa" in path else 2)
+    r.control["cars"] = [{"idx": i, "addr": f"127.0.0.1:{8900 + i}", "ack_age_s": None} for i in range(3)]
+    time.sleep(0.3)
+    # one board, not the controller's: INITIALIZE by itself, once
+    assert r.hub.bench_check() is True
+    _wait_job(r)
+    assert r.hub.bench_check() is False, "the same board must not restart the controller again"
+    ups = lambda: [ln for ln in log.read_text().splitlines() if ln.startswith("up")]   # noqa: E731
+    assert ups() == ["up"]
+    # the controller now drives it over its cable: nothing to do
+    r.control["cars"][0] = {"idx": 0, "addr": "serial:" + boards[0], "ack_age_s": 0.05}
+    time.sleep(0.3)
+    assert r.hub.bench_check(force=True) is False
+    # a second board: never both, never a guess; the page lists both, which car each is
+    boards.append("/dev/serial/by-id/usb-Silicon_Labs_CP2102N_bbbb2222-if00-port0")
+    assert r.hub.bench_check() is False
+    st = r.state()["bench"]
+    assert st["on"] is True and [(b["car"], b["in_use"]) for b in st["boards"]] == [(0, True), (2, False)]
+    code, body = r.post("/api/bench", data={"port": Path(boards[1]).name})
+    assert code == 200, body
+    _wait_job(r)
+    assert ups()[-1] == f"up --usb-board {boards[1]}"
+    assert r.post("/api/bench", data={"port": "nope"})[0] == 400
+    assert r.post("/api/bench", headers={}, data={"port": Path(boards[1]).name})[0] == 403
+    r.hub.fleet = {"esp": "auto"}
+    assert r.post("/api/bench", data={"port": Path(boards[1]).name})[0] == 409, "only in bench mode"
+
+
+def test_arena_up_drives_only_the_chosen_board_when_several_are_on_usb(monkeypatch, tmp_path):
+    cli = _arena_cli(monkeypatch)
+    monkeypatch.setattr(cli, "HOTSPOT_CARS", tmp_path / "none.json")
+    two = ["/dev/serial/by-id/board-a", "/dev/serial/by-id/board-b"]
+    monkeypatch.setattr(cli, "usb_esp_ports", lambda: list(two))
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout='{"car":2}\n'))
+    cfg = types.SimpleNamespace(control=types.SimpleNamespace(local=True, python="python3"))
+    with pytest.raises(SystemExit):                        # two boards and no choice: refuse
+        cli.usb_bench_esp(cfg, 3, {})
+    assert cli.usb_bench_esp(cfg, 3, {}, "board-b") == \
+        "127.0.0.1:8900,127.0.0.1:8901,serial:/dev/serial/by-id/board-b"
+    with pytest.raises(SystemExit):
+        cli.usb_bench_esp(cfg, 3, {}, "board-c")
 
 
 def test_facing_outward_near_the_edge_is_shown_but_does_not_block_start(rig):

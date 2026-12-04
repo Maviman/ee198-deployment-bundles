@@ -195,3 +195,16 @@ def test_bytes_from_a_replaced_session_are_ignored():
     pump(ep, 0.1, acks)
     assert [a["ack"] for a in acks] == [7]
     ep.close(drain_s=0.0)
+
+
+def test_one_scan_resolves_every_car_and_the_cache_expires_with_bluez(monkeypatch):
+    """The radio cannot scan with two links up, so a device seen once (by any endpoint's
+    scan) or last disconnected is reused for SEEN_MAX_AGE_S, then forgotten."""
+    from pc_controller import ble_link as B
+    monkeypatch.setattr(B, "_seen", {})
+    B._remember("hive-car1", "dev1", now=100.0)
+    B._remember("hive-car2", "dev2", now=100.0)
+    assert B._recent("hive-car1", now=100.0 + B.SEEN_MAX_AGE_S) == "dev1"
+    assert B._recent("hive-car2", now=110.0) == "dev2"
+    assert B._recent("hive-car1", now=100.1 + B.SEEN_MAX_AGE_S) is None
+    assert B._recent("hive-car0", now=100.0) is None

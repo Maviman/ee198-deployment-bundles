@@ -135,7 +135,11 @@ class Telemetry:
 
 
 class ControlPort:
-    """Localhost-only UDP command port: {"cmd": "arm"|"disarm"|"status"|"manual"|"manual_off"}.
+    """Localhost-only UDP command port: {"cmd": "arm"|"disarm"|"status"|"manual"|"manual_off"|"park"}.
+
+    "park" ({"cmd": "park", "car": i}) stops car i (zero throttle, wheels centred) for the rest
+    of the run while the others play on: the dashboard's watchdog sends it for a car that
+    crossed the tape. ARM and STOP clear it.
 
     "manual" ({"cmd": "manual", "thr": t, "steer": s, "car": i}) drives car i by hand (the
     dashboard's manual drive): refused while the policy is armed, and it lasts
@@ -172,6 +176,8 @@ class ControlPort:
 
 MANUAL_DEADMAN_S = 0.3        # manual drive stops this long after the last "manual" command
 MANUAL_PERIOD_S = 0.05        # manual commands go to the car at 20 Hz, poses or not
+MANUAL_REARM_S = 0.5          # after STOP / manual_off, "manual" is refused this long: the page that was
+                              # driving refreshes every 0.1 s and must hear "ended", not restart the car
 
 
 def _clamp1(v) -> float:
@@ -186,11 +192,13 @@ def run_realtime(loop, link, *, pose_port: int, tick_hz: float = 10.0, stall_s: 
                  max_pose_age_s: float = 0.15, telemetry: str | None = None,
                  control_port: int | None = None, start_disarmed: bool = False,
                  model_name: str = "", log=print, stop=None,
-                 hold_radius: float | None = None) -> None:
+                 hold_radius: float | None = None, throttle_limit: float | None = None) -> None:
     """Run the loop until Ctrl-C/SIGTERM, or until ``stop`` (an optional threading.Event,
     for tests and embedders) is set. The pose socket is closed on the way out either way;
     the caller owns the link. ``hold_radius`` (metres) turns on the HoldZone around the
-    evader; None or 0 leaves the policy in charge at every distance."""
+    evader; None or 0 leaves the policy in charge at every distance. ``throttle_limit`` caps
+    every car's |throttle| after the policy (a slower fleet without touching the cars'
+    firmware); None leaves it as the model sends it."""
     n = loop.policy.num_pursuers
     source = UdpPoseSource(pose_port, expected_pursuers=n)
     tel = Telemetry(telemetry)
@@ -214,12 +222,16 @@ def run_realtime(loop, link, *, pose_port: int, tick_hz: float = 10.0, stall_s: 
     last_keepalive = 0.0
     stall_reason = ""
     manual = None                        # {"car", "thr", "steer", "until"} while driven by hand
+    parked: set[int] = set()             # cars stopped for the rest of the run (left the arena)
     last_manual_send = 0.0
+    manual_refused_until = 0.0           # a STOP / manual_off just ended manual drive (MANUAL_REARM_S)
     log(f"listening for pose frames on UDP :{pose_port}; tick {tick_hz:g} Hz; "
         f"{'DISARMED until `arena go`' if not armed else 'ARMED'} (ctrl-C to stop)")
     if hold is not None:
         log(f"HOLD ZONE on: a car within {hold.radius:g} m of the evader stands still (buttons released, "
             f"still armed); it drives again once the evader is {hold.resume_radius:g} m away")
+    if throttle_limit is not None:
+        log(f"SPEED CAP on: every car's throttle is limited to +-{throttle_limit:g}")
 
     def send_state_telemetry(now: float) -> None:
         cars = []
@@ -254,6 +266,7 @@ def run_realtime(loop, link, *, pose_port: int, tick_hz: float = 10.0, stall_s: 
             "roles": list(getattr(loop, "roles", None) or []) or None,   # role commanders only
             "manual": None if manual is None else {"car": manual["car"],
                                                    "cmd": [round(manual["thr"], 3), round(manual["steer"], 3)]},
+            "parked": sorted(parked), "throttle_limit": throttle_limit,
         })
 
     def estop(reason: str) -> None:
@@ -272,6 +285,7 @@ def run_realtime(loop, link, *, pose_port: int, tick_hz: float = 10.0, stall_s: 
                         manual = None
                         log("MANUAL DRIVE ended: armed by operator")
                     armed = True
+                    parked.clear()
                     log("ARMED by operator")
                 elif cmd == "disarm":
                     if armed:
@@ -280,6 +294,8 @@ def run_realtime(loop, link, *, pose_port: int, tick_hz: float = 10.0, stall_s: 
                         log("MANUAL DRIVE ended by STOP")
                     armed = False
                     manual = None
+                    manual_refused_until = now + MANUAL_REARM_S
+                    parked.clear()
                     estop("operator")
                 elif cmd == "manual":
                     car = int(msg.get("car", 0) or 0)
@@ -289,17 +305,32 @@ def run_realtime(loop, link, *, pose_port: int, tick_hz: float = 10.0, stall_s: 
                         error = "no car link (dry run)"
                     elif not 0 <= car < n:
                         error = f"car {car} is not in this fleet (0..{n - 1})"
+                    elif manual is None and now < manual_refused_until:
+                        error = "manual drive was just ended (STOP / manual off): turn MANUAL DRIVE on again"
                     else:
                         if manual is None:
                             log(f"MANUAL DRIVE on: car {car} driven from the dashboard")
                         manual = {"car": car, "thr": _clamp1(msg.get("thr")), "steer": _clamp1(msg.get("steer")),
                                   "until": now + MANUAL_DEADMAN_S}
+                elif cmd == "park":
+                    try:
+                        car = int(msg.get("car"))
+                    except (TypeError, ValueError):
+                        car = -1
+                    if not 0 <= car < n:
+                        error = f"car {msg.get('car')!r} is not in this fleet (0..{n - 1})"
+                    elif car not in parked:
+                        parked.add(car)
+                        log(f"car {car} PARKED (left the arena): stopped for the rest of the run"
+                            + ("; the other cars play on" if len(parked) < n else ""))
                 elif cmd == "manual_off":
                     if manual is not None:
                         log("MANUAL DRIVE off -> E-stop")
                         estop("manual off")
                     manual = None
-                reply = {"armed": armed, "state": state, "ticks": ticks, "manual": manual is not None}
+                    manual_refused_until = now + MANUAL_REARM_S
+                reply = {"armed": armed, "state": state, "ticks": ticks, "manual": manual is not None,
+                         "parked": sorted(parked)}
                 if error:
                     reply["error"] = error
                 ctl.reply(addr, reply)
@@ -384,6 +415,12 @@ def run_realtime(loop, link, *, pose_port: int, tick_hz: float = 10.0, stall_s: 
             action = loop.tick(pursuer_poses=pursuers, evader_pose=evader)
             if hold is not None:
                 action = hold.apply(action, pursuers, evader, log)
+            if throttle_limit is not None or parked:
+                action = np.array(action, dtype=float)          # a copy: the loop may keep its own
+                if throttle_limit is not None:
+                    action[0::2] = np.clip(action[0::2], -throttle_limit, throttle_limit)
+                for i in parked:
+                    action[2 * i:2 * i + 2] = 0.0
             t_done = time.perf_counter()
             if link is not None and manual is None:
                 if armed:

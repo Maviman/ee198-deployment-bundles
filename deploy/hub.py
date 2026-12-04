@@ -76,6 +76,15 @@ HERE = Path(__file__).resolve().parent
 # Alert thresholds. Budget numbers come from the training-side robustness
 # grid: ~0.1 s camera->command is the policy's tolerance, 0.2 s collapses it.
 BUDGET_TOTAL_MS = 100.0
+# A 3-car commander (rc16_hive_*) spends ~40 ms p50 / 60-70 ms p95 of CPU per tick on
+# top of ~47 ms of camera, so it cannot meet 100 ms; it was trained with 0.1 s of
+# delay in half its episodes. Operator's call (2026-12-03): 150 ms for those models.
+BUDGET_TOTAL_MS_3CAR = 150.0
+
+
+def budget_total_ms(c) -> float:
+    """The camera->command p95 budget for the model the controller runs (its `n`)."""
+    return BUDGET_TOTAL_MS_3CAR if int((c or {}).get("n") or 1) >= 3 else BUDGET_TOTAL_MS
 WARN_VISION_P95_MS = 50.0
 WARN_VIS_PCT = 95.0
 WARN_DRIFT_PX = 8.0
@@ -96,6 +105,32 @@ def usb_esp_ports() -> list[str]:
         return []
     globs = ("usb-Silicon_Labs_CP210*", "usb-Espressif*", "usb-1a86_*", "usb-FTDI_*")
     return sorted(str(p) for g in globs for p in d.glob(g))
+
+
+def probe_board(path: str, timeout_s: float = 1.2) -> int | None:
+    """The CAR_INDEX a car board on USB reports to {"probe": 1}, or None. Opening the port with
+    pyserial's defaults does not reset the board, and a probe never touches the motors."""
+    try:
+        import serial
+    except ImportError:
+        return None
+    try:
+        with serial.Serial(path, 115200, timeout=0.1) as port:
+            time.sleep(0.2)
+            port.reset_input_buffer()
+            port.write(b'{"probe":1}\n')
+            buf, end = b"", time.time() + timeout_s
+            while time.time() < end:
+                buf += port.read(512)
+                for line in buf.split(b"\n"):
+                    if line.startswith(b'{"car"'):
+                        try:
+                            return int(json.loads(line)["car"])
+                        except (ValueError, KeyError, TypeError):
+                            pass
+    except (OSError, ValueError) as exc:          # serial.SerialException is an OSError
+        _ = exc
+    return None
 
 
 def find_arena_cli() -> str:
@@ -176,8 +211,12 @@ class Hub:
         # the dashboard's fleet menu: `arena fleet --json` (current model, car count, installed
         # models), refreshed in the background and after every job
         self.fleet: dict = {}
+        self._bench_seen = None          # the USB board the bench check last acted on
+        self._bench_lock = threading.Lock()
+        self._bench_index: dict[str, int | None] = {}   # realpath -> CAR_INDEX it reported
         if getattr(args, "arena_cli", ""):
             threading.Thread(target=self._fleet_thread, daemon=True).start()
+            threading.Thread(target=self._bench_thread, daemon=True).start()
         # where `arena scan` leaves its annotated snapshot: copied next to the arena CLI when
         # the camera is on the other Orin, written to ~/.arena/scan when it is on this one
         cli = getattr(args, "arena_cli", "")
@@ -294,11 +333,15 @@ class Hub:
             if c.get("state") == "STALLED":
                 add("error", f"pose feed stalled: {c.get('stall_reason')}; cars E-stopped")
             tot = (c.get("lat_ms") or {}).get("total") or {}
-            if tot.get("p95", 0) > BUDGET_TOTAL_MS:
+            if tot.get("p95", 0) > budget_total_ms(c):
                 add("error", f"camera->command p95 {tot['p95']:.0f} ms is over the "
-                             f"{BUDGET_TOTAL_MS:.0f} ms budget")
+                             f"{budget_total_ms(c):.0f} ms budget")
             if c.get("bad_frames"):
                 add("warn", f"{c['bad_frames']} malformed pose frames skipped")
+            n_model = int(c.get("n") or 1)
+            if len(c.get("cars") or []) < n_model:
+                add("error", f"the model drives {n_model} cars but only {len(c.get('cars') or [])} "
+                             "car address(es) are configured: list every car in [fleet] esp")
             for car in c.get("cars", []):
                 if car.get("ack_age_s") is None:
                     add("error", f"car {car['idx']} ({car['addr']}) has never answered")
@@ -335,6 +378,7 @@ class Hub:
                 "can_control": bool(client_local),
                 "can_init": bool(getattr(self.args, "arena_cli", "")),
                 "usb_esp": [Path(p).name for p in usb_esp_ports()],
+                "bench": self.bench_state(),
                 "ready": ready, "run": run, "init": dict(self.init_job, lines=self.init_job["lines"][-14:]),
                 "fleet": self.fleet,
                 "scan_png": (lambda q: q.stat().st_mtime if q else None)(self.scan_png()),
@@ -394,7 +438,8 @@ class Hub:
         c_ok = c is not None and c_age < 1.0
         v_ok = v is not None and v_age < 1.0
         chk("controller telemetry is live", c_ok, "" if c_ok else "no controller telemetry (run INITIALIZE)")
-        chk("camera service is live", v_ok and v.get("status") == "streaming",
+        # "streaming (synthetic)" is `arena sim`'s rendered camera: a rehearsal must be able to START
+        chk("camera service is live", v_ok and v.get("status") in ("streaming", "streaming (synthetic)"),
             "" if v_ok else "no vision telemetry (run INITIALIZE)")
         armed = bool(c and c.get("armed"))
         chk("controller is RUNNING and disarmed", c_ok and c.get("state") == "RUNNING" and not armed,
@@ -412,42 +457,60 @@ class Hub:
             seen_ok, seen_txt = bool(veh) and not bad, ", ".join(bad)
         chk("car and evader both seen", seen_ok, seen_txt)
         cars = (c or {}).get("cars") or []
+        n_model = int((c or {}).get("n") or 1)
         bad_cars = [f"car {x['idx']}" for x in cars
                     if x.get("ack_age_s") is None or x["ack_age_s"] > READY_ACK_S or x.get("slot") is False]
-        chk("every car link is answering", c_ok and bool(cars) and not bad_cars,
-            ", ".join(bad_cars) + " silent" if bad_cars else ("" if cars else "no cars linked"))
+        short = len(cars) < n_model         # a slot with no address: that car would never move
+        why = [", ".join(bad_cars) + " silent"] if bad_cars else []
+        if short:
+            why.append(f"the model drives {n_model} cars but only {len(cars)} linked "
+                       "(list every car in [fleet] esp, CAR_INDEX order)")
+        chk("every car link is answering", c_ok and bool(cars) and not bad_cars and not short,
+            "; ".join(why) if why else ("" if cars else "no cars linked"))
         p95 = (((c or {}).get("lat_ms") or {}).get("total") or {}).get("p95")
-        chk("camera to command latency within budget", p95 is not None and p95 < BUDGET_TOTAL_MS,
-            "" if p95 is None else f"p95 {p95:.0f} ms of {BUDGET_TOTAL_MS:.0f}")
+        chk("camera to command latency within budget", p95 is not None and p95 < budget_total_ms(c),
+            "" if p95 is None else f"p95 {p95:.0f} ms of {budget_total_ms(c):.0f}")
         errs = [a["text"] for a in self.alerts() if a["level"] == "error"]
         chk("no error alerts", not errs, "; ".join(errs[:3]))
 
         poses = (c or {}).get("poses")
         if c_ok and poses and poses.get("pursuers"):
-            px, py, h = poses["pursuers"][0]
             ex, ey = poses["evader"][0], poses["evader"][1]
             hw, hh = ((v or {}).get("arena") or [0.915, 0.915])[:2]
-            inside = abs(px) < hw - START_MARGIN_M and abs(py) < hh - START_MARGIN_M
-            chk("car starts inside the arena", inside, f"at ({px:.2f}, {py:.2f})")
-            near_edge = max(abs(px), abs(py)) >= EDGE_FACING_M
-            inward = (px * math.cos(h) + py * math.sin(h)) < 0
+            many = len(poses["pursuers"]) > 1
+            name = (lambda i: f"car {i} " if many else "")
+            outside, outward = [], []
+            for i, (qx, qy, qh) in enumerate(poses["pursuers"]):
+                if not (abs(qx) < hw - START_MARGIN_M and abs(qy) < hh - START_MARGIN_M):
+                    outside.append(f"{name(i)}at ({qx:.2f}, {qy:.2f})")
+                if max(abs(qx), abs(qy)) >= EDGE_FACING_M and (qx * math.cos(qh) + qy * math.sin(qh)) >= 0:
+                    outward.append(f"{name(i)}at ({qx:.2f}, {qy:.2f})")
+            px, py, h = poses["pursuers"][0]
+            chk("car starts inside the arena", not outside,
+                "; ".join(outside) if outside else f"at ({px:.2f}, {py:.2f})")
             # Advisory only (operator's call, 2026-11-18): any start pose is allowed. A car facing
             # out near the tape may drive out first; the run watchdog disarms it at the edge.
-            chk("car faces inward if it starts near an edge", (not near_edge) or inward,
-                "" if not near_edge or inward else
-                f"at ({px:.2f}, {py:.2f}) facing outward: allowed, the watchdog stops it at the tape",
+            chk("car faces inward if it starts near an edge", not outward,
+                "" if not outward else
+                "; ".join(outward) + " facing outward: allowed, the watchdog stops it at the tape",
                 advisory=True)
             cmd = c.get("cmd") or [0.0, 0.0]
             ang = (math.atan2(ey - py, ex - px) - h + math.pi) % (2 * math.pi) - math.pi
             ok_sign = abs(ang) < math.radians(30) or abs(cmd[1]) < 0.2 or ((cmd[1] > 0) == (ang > 0))
+            # A 3-car commander steers each car to its play's target (a flank, a cut-off, a
+            # regroup point), not at the evader, so this test cannot judge it: shown, not blocking.
+            # The calibration it guards is shared, so a 1-car model still checks the frame.
             chk("steering sign agrees with the evader's side (frame not mirrored)", ok_sign,
                 "" if ok_sign else f"evader is {abs(math.degrees(ang)):.0f} deg to the "
                                    f"{'left' if ang > 0 else 'right'} but the policy steers "
-                                   f"{'left' if cmd[1] > 0 else 'right'}: mirrored calibration?")
+                                   f"{'left' if cmd[1] > 0 else 'right'}"
+                                   + (": a 3-car play steers to its own target, not blocking" if n_model > 1
+                                      else ": mirrored calibration?"),
+                advisory=n_model > 1)
         else:
             chk("car and evader poses are flowing", False, "no poses yet")
         return {"ok": all(x["ok"] or x.get("advisory") for x in checks), "checks": checks,
-                "hold_radius": (c or {}).get("hold_radius")}
+                "hold_radius": (c or {}).get("hold_radius"), "budget_ms": budget_total_ms(c)}
 
     def arm(self) -> tuple[int, dict]:
         """START: arm only if readiness() is green, then watch the run."""
@@ -460,7 +523,7 @@ class Hub:
         reply = self._ctl("arm")
         if reply.get("armed") is not True:
             return 502, {"error": reply.get("error") or f"controller did not arm: {reply}"}
-        self.run.update(armed_at=time.time(), halt_reason=None, halt_at=None)
+        self.run.update(armed_at=time.time(), halt_reason=None, halt_at=None, parked=[])
         self._watch_gen += 1
         threading.Thread(target=self.run_watchdog, args=(self._watch_gen,), daemon=True).start()
         self.event(f"START pressed: ARMED, auto-stop after {self.run['cap_s']:g} s")
@@ -470,8 +533,13 @@ class Hub:
         """Supervises one operator-started run and disarms on its own: at the time cap, when
         the car leaves the arena, or when the pose feed is lost (the controller has already
         E-stopped; it would resume driving by itself when poses return, which for a car that
-        was lost is not what an operator expects, so the run ends instead)."""
-        t0, bad_since, reason = time.time(), None, None
+        was lost is not what an operator expects, so the run ends instead).
+
+        With several cars, one that crosses the tape is PARKED (stopped for the rest of the
+        run) and the others play on; the run ends when every car is parked. Ending the run
+        for one car E-stopped all of them, and an E-stop only lets go of the motor: the cars
+        still heading for the tape coasted out after it (operator's report, 2026-12-03)."""
+        t0, bad_since, reason, parked = time.time(), None, None, set()
         while gen == self._watch_gen:
             time.sleep(0.1)
             now = time.time()
@@ -488,9 +556,23 @@ class Hub:
             else:
                 poses = c.get("poses") or {}
                 hw, hh = ((v or {}).get("arena") or [0.915, 0.915])[:2]
-                for q in poses.get("pursuers") or []:
-                    if abs(q[0]) > hw + 0.005 or abs(q[1]) > hh + 0.005:
+                cars = poses.get("pursuers") or []
+                for i, q in enumerate(cars):
+                    if i in parked or not (abs(q[0]) > hw + 0.005 or abs(q[1]) > hh + 0.005):
+                        continue
+                    if len(cars) == 1:
                         reason = f"car left the arena ({q[0]:.2f}, {q[1]:.2f})"
+                        continue
+                    r = self._ctl("park", car=i)
+                    if "error" in r or i not in (r.get("parked") or []):   # an older controller ignores it
+                        reason = f"car {i} left the arena ({q[0]:.2f}, {q[1]:.2f}) and could not be parked"
+                        continue
+                    parked.add(i)
+                    self.run["parked"] = sorted(parked)
+                    self.event(f"car {i} left the arena ({q[0]:.2f}, {q[1]:.2f}): parked, "
+                               + ("the other cars play on" if len(parked) < len(cars) else "no car left"))
+                if cars and len(parked) == len(cars) and not reason:
+                    reason = "every car left the arena"
                 if c.get("state") != "RUNNING":
                     bad_since = bad_since or now
                     if now - bad_since > 1.0:
@@ -555,9 +637,91 @@ class Hub:
             self.refresh_fleet()
             time.sleep(20)
 
+    def bench_check(self, force: bool = False) -> bool:
+        """The bench ([fleet] esp = usb): the controller drives the ONE car board on this Orin's
+        USB over its cable. When the board plugged in is not the one the controller drives (a car
+        was swapped, or the controller is not running), run INITIALIZE, whose `arena up` puts the
+        new board in the slot of its own index. Once per board; a page load (force) tries again
+        after a failure. Never while a car is ARMED or driven by hand, or during another job.
+        True if it started INITIALIZE."""
+        if (self.fleet or {}).get("esp") != "usb":
+            return False
+        with self._bench_lock:
+            return self._bench_check(force)
+
+    def _cabled(self) -> tuple[dict, bool, dict[str, int]]:
+        """(controller telemetry, whether it is live, {realpath of a cabled board: its slot})."""
+        c = self.latest.get("control") or {}
+        live = time.time() - self.rx_at.get("control", 0) < 2.0
+        cabled = {os.path.realpath(str(x.get("addr", ""))[len("serial:"):].split("@")[0]): x.get("idx")
+                  for x in (c.get("cars") or []) if str(x.get("addr", "")).startswith("serial:")} if live else {}
+        return c, live, cabled
+
+    def _bench_check(self, force: bool) -> bool:
+        ports = usb_esp_ports()
+        c, live, cabled = self._cabled()
+        # Which car each board is: the controller's slot for the one it holds, a probe for the rest
+        # (once per board; a page load asks again, e.g. after an `index` change on the console).
+        reals = {os.path.realpath(x) for x in ports}
+        for k in list(self._bench_index):
+            if k not in reals or (force and k not in cabled):
+                del self._bench_index[k]
+        for x in ports:
+            r = os.path.realpath(x)
+            if r in cabled:
+                self._bench_index[r] = cabled[r]
+            elif r not in self._bench_index:
+                self._bench_index[r] = probe_board(x)
+        if len(ports) != 1:              # none, or several: the operator picks one (bench_use)
+            self._bench_seen = None
+            return False
+        board = os.path.realpath(ports[0])
+        if board in cabled:
+            self._bench_seen = board
+            return False
+        if (board == self._bench_seen and not force) or self.init_job["running"] or \
+                (live and (c.get("armed") or c.get("manual"))):
+            return False
+        self._bench_seen = board
+        self.event(f"bench: the car board on USB ({Path(ports[0]).name[-36:]}) is not the controller's: INITIALIZE")
+        return self._start_job("init")[0] == 200
+
+    def bench_state(self) -> dict:
+        """For the page: bench mode on? the boards on USB, which car each is, which one drives."""
+        _c, _live, cabled = self._cabled()
+        boards = []
+        for x in usb_esp_ports():
+            r = os.path.realpath(x)
+            boards.append({"port": Path(x).name, "car": self._bench_index.get(r), "in_use": r in cabled})
+        return {"on": (self.fleet or {}).get("esp") == "usb", "boards": boards}
+
+    def bench_use(self, body) -> tuple[int, dict]:
+        """The bench car menu: drive THIS board (one of several on USB), the others stay idle:
+        `arena up --usb-board <port>` restarts the controller with only that one on its cable."""
+        if (self.fleet or {}).get("esp") != "usb":
+            return 409, {"error": "not in bench mode ([fleet] esp = usb)"}
+        name = str((body or {}).get("port") or "") if isinstance(body, dict) else ""
+        pick = [x for x in usb_esp_ports() if Path(x).name == name]
+        if not pick:
+            return 400, {"error": f"no car board {name!r} on this Orin's USB"}
+        c, live, _cabled = self._cabled()
+        if live and c.get("manual"):
+            return 409, {"error": "a car is being driven by hand: turn MANUAL DRIVE off first"}
+        self._bench_seen = os.path.realpath(pick[0])
+        return self._start_job("bench", ["--usb-board", pick[0]])
+
+    def _bench_thread(self) -> None:
+        while True:
+            time.sleep(2.0)
+            try:
+                self.bench_check()
+            except Exception:       # noqa: BLE001 -- a check that failed must not kill the thread
+                pass
+
     # kind -> (button, [(arena subcommand, time limit s, run even if an earlier step failed)]);
     # "{args}" takes the arguments the request supplied (set_fleet)
     JOBS = {"init": ("INITIALIZE", [("up", 150, False)]),
+            "bench": ("USE THIS CAR", [("up {args}", 150, False)]),
             "scan": ("CALIBRATE", [("scan --tune-exposure", 200, False), ("up", 150, True)]),
             # build ~50 s + upload ~90 s at 115200 baud; `up` afterwards restarts a controller
             # the flash had to stop (a car on the cable), and is a no-op otherwise
@@ -789,6 +953,8 @@ def make_handler(hub: Hub):
         def do_GET(self):
             if self.path in ("/", "/index.html"):
                 self._send(200, page, "text/html; charset=utf-8")
+                # a page load looks at the USB at once (the bench), and retries a failed swap
+                threading.Thread(target=hub.bench_check, kwargs={"force": True}, daemon=True).start()
             elif self.path.startswith("/api/state"):
                 self._json(200, hub.state(client_local=is_local(self.client_address[0])))
             elif self.path.startswith("/video.mjpg"):
@@ -820,7 +986,7 @@ def make_handler(hub: Hub):
             if self.path.startswith("/api/stop"):
                 self._json(200, hub.disarm())
             elif self.path.startswith(("/api/arm", "/api/init", "/api/scan", "/api/fleet", "/api/flash",
-                                       "/api/manual")):
+                                       "/api/manual", "/api/bench")):
                 why = self._may_control()
                 if why:
                     self._json(403, {"error": why})
@@ -836,6 +1002,8 @@ def make_handler(hub: Hub):
                     self._json(*hub.manual_off())
                 elif self.path.startswith("/api/manual"):
                     self._json(*hub.manual(self._body()))
+                elif self.path.startswith("/api/bench"):
+                    self._json(*hub.bench_use(self._body()))
                 else:
                     self._json(*hub.initialize())
             else:

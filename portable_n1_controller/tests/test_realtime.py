@@ -33,6 +33,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 from pc_controller.esp_link import EspLink  # noqa: E402
 from pc_controller.portable_loop import PortableLoop  # noqa: E402
+from pc_controller import realtime  # noqa: E402
 from pc_controller.realtime import run_realtime  # noqa: E402
 from pc_controller.serial_link import SerialTarget  # noqa: E402
 from serial_board import PtyBoard  # noqa: E402
@@ -86,9 +87,10 @@ class SerialCar:
 
 class Harness:
     def __init__(self, *, start_disarmed=False, max_pose_age_s=0.15, transport="udp",
-                 hold_radius=None) -> None:
+                 hold_radius=None, throttle_limit=None) -> None:
         self.transport = transport
         self.hold_radius = hold_radius
+        self.throttle_limit = throttle_limit
         self.pose_port, self.ctl_port = free_port(), free_port()
         self.car = SerialCar() if transport == "serial" else Car()
         self.loop = PortableLoop(str(ROOT / "models" / "n1_catch"))
@@ -109,7 +111,8 @@ class Harness:
         try:
             run_realtime(self.loop, self.link, pose_port=self.pose_port, control_port=self.ctl_port,
                          start_disarmed=start_disarmed, max_pose_age_s=max_pose_age_s,
-                         log=self.logs.append, stop=self.halt, hold_radius=self.hold_radius)
+                         log=self.logs.append, stop=self.halt, hold_radius=self.hold_radius,
+                         throttle_limit=self.throttle_limit)
         except OSError:
             pass
 
@@ -267,6 +270,34 @@ def test_hold_zone_is_off_unless_asked_for(harness):
     assert not any("HOLD" in line for line in h.logs)
 
 
+def test_the_speed_cap_limits_every_throttle_and_leaves_steering_alone(harness):
+    h = harness(throttle_limit=0.3)
+    h.stream(1.0, poses=((-0.5, 0.0, 0.0), (0.5, 0.2, 1.0)))   # the car faces the evader: full throttle
+    thr = [pair[0] for p in driving(h.car.packets) for pair in p["cmd"]]
+    assert thr and max(abs(v) for v in thr) <= 0.3 + 1e-6 and max(thr) > 0.25, thr
+    assert any("SPEED CAP" in line for line in h.logs)
+
+
+def test_a_parked_car_is_stopped_but_not_estopped_until_the_next_arm(harness):
+    h = harness()
+    far = ((-0.5, 0.0, 0.0), (0.5, 0.2, 1.0))
+    h.stream(0.6, poses=far)
+    assert moves(h.car.packets)
+    assert h.command("park", car=0)["parked"] == [0]
+    assert "error" in h.command("park", car=5)
+    t_park = time.time()
+    h.stream(0.8, poses=far)
+    time.sleep(0.15)
+    after = [p for _t, p in h.car.packets if p["t"] > t_park + 0.25]
+    assert after and all(not p["estop"] and p["cmd"] == [[0.0, 0.0]] for p in after), \
+        "a parked car must get [0, 0] (wheels centred, motor off), not a drive command"
+    assert any("PARKED" in line for line in h.logs)
+    h.command("arm")                                   # a new run starts with every car in play
+    t_arm = time.time()
+    h.stream(0.8, poses=far)
+    assert moves([(0, p) for _t, p in h.car.packets if p["t"] > t_arm + 0.25])
+
+
 def test_malformed_frames_are_skipped_not_fatal(harness):
     h = harness()
     for _ in range(5):
@@ -300,8 +331,10 @@ def test_manual_drive_is_refused_while_armed_and_ended_by_stop_or_arm(harness):
     reply = h.command("manual", thr=1.0, steer=0.0)
     assert "error" in reply and reply["manual"] is False, "never while the policy drives"
     h.command("disarm")
+    time.sleep(realtime.MANUAL_REARM_S)               # a STOP refuses manual drive briefly (below)
     assert h.command("manual", thr=0.5, steer=0.0)["manual"] is True
     assert h.command("disarm")["manual"] is False, "STOP ends manual drive"
+    time.sleep(realtime.MANUAL_REARM_S)
     assert h.command("manual", thr=0.5, steer=0.0)["manual"] is True
     assert h.command("manual_off")["manual"] is False
     time.sleep(0.15)
@@ -314,3 +347,29 @@ def test_manual_values_are_clamped_and_garbage_is_zero(harness):
     time.sleep(0.15)
     drive = [p for _t, p in h.car.packets if not p["estop"]]
     assert drive and drive[-1]["cmd"][0] == [1.0, 0.0]
+
+
+def test_a_stop_from_elsewhere_is_not_undone_by_the_page_still_sending(harness):
+    """STOP / `arena halt` / `arena up` / FLASH CAR disarm the controller while the dashboard is
+    still in MANUAL DRIVE and refreshing at 10 Hz. The page's next refresh must be refused, not
+    start manual drive again (2026-12-03 15:29:54 and 15:31:53: "ended by STOP" then "on")."""
+    h = harness(start_disarmed=True)
+    assert h.command("manual", thr=0.6, steer=0.0)["manual"] is True
+    h.command("disarm")                                   # STOP from anywhere but this page
+    reply = h.command("manual", thr=0.6, steer=0.0)       # the page's next refresh, W still held
+    assert reply["manual"] is False and "error" in reply, "STOP ended it; a refresh must not restart it"
+    time.sleep(0.15)
+    assert h.car.packets[-1][1]["estop"], "the car stays stopped"
+    assert sum(line.startswith("MANUAL DRIVE on") for line in h.logs) == 1
+    time.sleep(realtime.MANUAL_REARM_S)
+    assert h.command("manual", thr=0.6, steer=0.0)["manual"] is True, "a deliberate new start works"
+
+
+def test_a_late_command_cannot_overtake_manual_off(harness):
+    """The page's last refresh can still be in flight when MANUAL DRIVE: OFF is clicked."""
+    h = harness(start_disarmed=True)
+    assert h.command("manual", thr=0.6, steer=0.0)["manual"] is True
+    assert h.command("manual_off")["manual"] is False
+    assert h.command("manual", thr=0.6, steer=0.0)["manual"] is False
+    time.sleep(0.15)
+    assert h.car.packets[-1][1]["estop"]

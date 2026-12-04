@@ -207,7 +207,18 @@ def main() -> None:
                          "once the evader is M + 0.1 m away. Not an E-stop, not a capture: nothing ends. "
                          "Default: the ARENA_HOLD_RADIUS environment variable, else the number in "
                          "~/.arena/hold_radius (so a plain `arena up` keeps it), else off (0 = off)")
+    rt.add_argument("--throttle-limit", type=float, default=None, metavar="T",
+                    help="cap every car's |throttle| at T (0.1..1) after the policy: a slower fleet "
+                         "without touching the cars. Default: the ARENA_THROTTLE_LIMIT environment "
+                         "variable, else off. `arena up` passes [fleet] throttle_limit")
     args = parser.parse_args()
+    if args.throttle_limit is None and os.environ.get("ARENA_THROTTLE_LIMIT"):
+        try:
+            args.throttle_limit = float(os.environ["ARENA_THROTTLE_LIMIT"])
+        except ValueError:
+            parser.error(f"ARENA_THROTTLE_LIMIT={os.environ['ARENA_THROTTLE_LIMIT']!r} is not a number")
+    if args.throttle_limit is not None and not 0.1 <= args.throttle_limit <= 1.0:
+        parser.error("--throttle-limit must be 0.1..1 (1 = no cap)")
     explicit_hold = args.hold_radius is not None
     hold_src = "--hold-radius"
     if not explicit_hold:
@@ -320,6 +331,7 @@ def main() -> None:
                          max_pose_age_s=args.max_pose_age, telemetry=args.telemetry,
                          control_port=args.control_port, start_disarmed=args.start_disarmed,
                          model_name=args.model, hold_radius=args.hold_radius or None,
+                         throttle_limit=args.throttle_limit,
                          log=lambda m: print(f"[control {time.strftime('%H:%M:%S')}] {m}", flush=True))
     finally:
         if link is not None:

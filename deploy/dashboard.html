@@ -124,17 +124,25 @@
   </section>
   <section class="panel" id="manualpanel">
     <h2>Manual drive (debug) <span class="sub" id="manualsub"></span></h2>
+    <div class="manual" id="benchrow" style="display:none">
+      <label>bench car on USB <select id="benchboard"></select></label>
+      <button class="act" id="benchuse">USE THIS CAR</button>
+      <span class="sub" id="benchsub"></span>
+    </div>
     <div class="manual">
       <button class="act" id="manualbtn" title="Drive the car by hand from this page. Only from a browser on the control Orin, and only while the policy is not armed.">MANUAL DRIVE: OFF</button>
-      <label>motor power <input type="range" id="mpower" min="0" max="100" value="60"> <span id="mpowerv"></span></label>
+      <label>car <select id="mcar"></select></label>
+      <label>motor power <input type="range" id="mpower" min="0" max="100" value="100"> <span id="mpowerv"></span></label>
       <label>turn <input type="range" id="msteer" min="0" max="100" value="100"> <span id="msteerv"></span></label>
       <div class="keys"><span id="kW">W</span><span id="kA">A</span><span id="kS">S</span><span id="kD">D</span><span id="kSp">SPACE</span></div>
       <div class="sub" id="manualcmd"></div>
     </div>
     <div class="sub">W / S: forward / reverse at the motor power. A / D: turn left / right by the turn amount. SPACE or
       releasing every key: stop. The car stops by itself 0.3 s after this page stops sending (tab hidden, page closed,
-      network lost). STOP ends manual drive. Binary drive on the car (the current setting) runs the motor at full
-      power whenever motor power is 34% or more, and not at all below that.</div>
+      network lost). STOP ends manual drive. On a car with `drive pwm` the motor gets motor power x the car's own
+      `limit` (0.60 now: 100% = 60% duty, 60% = 36% duty, which may not turn the motor at all), and the fleet's
+      speed cap applies only to the policy, not here; a car on `drive binary`
+      runs at full power whenever motor power is 34% or more, and not at all below that.</div>
   </section>
   <section class="panel" id="feedpanel">
     <h2>Corner cameras: tag check <span class="sub" id="feedsub"></span></h2>
@@ -165,7 +173,7 @@
       <div class="bar" id="latbar"><span class="budget" id="budget"></span></div>
       <div class="legend" id="latlegend"></div>
       <canvas id="spark" width="600" height="60"></canvas>
-      <div class="sub">camera &rarr; command p50, last ~60 s. Red line = 100 ms budget.</div>
+      <div class="sub" id="latsub">camera &rarr; command p50, last ~60 s. Red line = 100 ms budget.</div>
     </section>
     <section class="panel">
       <h2>Cars</h2>
@@ -381,12 +389,14 @@ async function post(path, body) {
   return { ok: r.ok, j };
 }
 // MANUAL DRIVE: while ON, the page sends one command every 100 ms (zero when no key is held);
-// the controller drives car 0 with it and stops the car 0.3 s after the last one arrives.
-let manualOn = false, manualTimer = null, manualErr = null;
+// the controller drives the car picked in `mcar` with it and stops it 0.3 s after the last one.
+let manualOn = false, manualTimer = null, manualErr = null, mcarPicked = false, mcarSig = "";
+$("mcar").onchange = () => { mcarPicked = true; };
 const keys = { w: false, a: false, s: false, d: false };
 function manualCmd() {
   const p = +$("mpower").value / 100, t = +$("msteer").value / 100;
-  return { thr: keys.w === keys.s ? 0 : (keys.w ? p : -p), steer: keys.a === keys.d ? 0 : (keys.a ? t : -t), car: 0 };
+  return { thr: keys.w === keys.s ? 0 : (keys.w ? p : -p), steer: keys.a === keys.d ? 0 : (keys.a ? t : -t),
+           car: +$("mcar").value || 0 };
 }
 function showKeys() {
   for (const [k, id] of [["w", "kW"], ["a", "kA"], ["s", "kS"], ["d", "kD"]]) $(id).classList.toggle("on", manualOn && keys[k]);
@@ -401,6 +411,7 @@ async function manualTick() {
   if (document.hidden) { stopManual("tab hidden: stopped"); return; }
   try {
     const { ok, j } = await post("/api/manual", manualCmd());
+    if (!manualOn) return;          // turned off while this was in flight: the controller refuses it, as it should
     if (!ok) { stopManual("refused: " + (j.error || "unknown")); return; }
     manualErr = null;
   } catch (e) { manualErr = "hub unreachable (the car stops by itself)"; }
@@ -437,6 +448,46 @@ document.addEventListener("keyup", (e) => {
 window.addEventListener("blur", () => { for (const k in keys) keys[k] = false; showKeys(); });
 document.addEventListener("visibilitychange", () => { if (document.hidden && manualOn) stopManual("tab hidden: stopped"); });
 showKeys();
+
+// THE BENCH ([fleet] esp = usb): the controller drives ONE car board on this Orin's USB over its
+// cable. One board plugged in: the hub switches to it by itself. Several: pick one here; the
+// others stay idle (never driven together).
+let benchPicked = false, benchSig = "";
+$("benchboard").onchange = () => { benchPicked = true; if (S) render(); };
+$("benchuse").onclick = async () => {
+  actionMsg = null; $("benchuse").disabled = true;
+  try {
+    const { ok, j } = await post("/api/bench", { port: $("benchboard").value });
+    if (!ok) actionMsg = "USE THIS CAR refused: " + (j.error || "unknown");
+  } catch (e) { actionMsg = "hub unreachable: " + e; }
+  if (S) render();
+};
+function boardId(port) { const m = /_([0-9a-f]{8})[0-9a-f]*-if/.exec(port); return m ? m[1] : port.slice(-12); }
+function renderBench(canCtl, armedNow, job) {
+  const b = S.bench || { on: false, boards: [] }, tags = (S.fleet && S.fleet.tags) || [];
+  $("benchrow").style.display = b.on ? "" : "none";
+  if (!b.on) return;
+  const sig = b.boards.map((x) => `${x.port}|${x.car}|${x.in_use}`).join(",");
+  if (sig !== benchSig) {
+    benchSig = sig;
+    const keep = $("benchboard").value;
+    $("benchboard").innerHTML = b.boards.map((x) => `<option value="${x.port}">`
+      + (x.car == null ? "car ?" : `car ${x.car}` + (tags[x.car] != null ? ` · tag ${tags[x.car]}` : ""))
+      + ` (board ${boardId(x.port)})` + (x.in_use ? " - driving" : "") + "</option>").join("");
+    const using = b.boards.find((x) => x.in_use);
+    $("benchboard").value = benchPicked && b.boards.some((x) => x.port === keep) ? keep
+      : using ? using.port : (b.boards[0] || {}).port || "";
+  }
+  const sel = b.boards.find((x) => x.port === $("benchboard").value);
+  $("benchuse").disabled = !canCtl || armedNow || !!job.running || manualOn || !sel || sel.in_use;
+  $("benchuse").textContent = job.running && job.kind === "bench" ? "SWITCHING…" : "USE THIS CAR";
+  $("benchsub").textContent = !b.boards.length ? "no car board on this Orin's USB"
+    : b.boards.length === 1 ? (b.boards[0].in_use ? "driving the one board on USB" : "switching to the board on USB by itself…")
+    : `${b.boards.length} boards on USB: only the one marked "driving" is controlled`;
+  $("benchuse").title = !canCtl ? "only from a browser on the control Orin"
+    : manualOn ? "turn MANUAL DRIVE off first" : sel && sel.in_use ? "this board is the one driving"
+    : "restart the controller with only this board on its cable (about 10 s)";
+}
 
 // FLASH CAR asks first, like START: the first click arms the button for 5 s, the second flashes.
 let flashConfirmUntil = 0;
@@ -607,8 +658,9 @@ function drawSpark() {
   const cv = $("spark"), g = cv.getContext("2d"), W = cv.width, H = cv.height;
   g.clearRect(0, 0, W, H);
   const pts = ((S && S.series) || []).filter((p) => p[1] != null);
-  const top = 120;
-  const yb = H - (100 / top) * H;
+  const budget = (S && S.ready && S.ready.budget_ms) || 100;
+  const top = budget * 1.2;
+  const yb = H - (budget / top) * H;
   g.strokeStyle = "#f85149"; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(0, yb); g.lineTo(W, yb); g.stroke(); g.setLineDash([]);
   if (pts.length < 2) return;
   const t0 = pts[0][0], t1 = pts[pts.length - 1][0] || t0 + 1;
@@ -644,7 +696,7 @@ function render() {
   $("start").title = !canCtl ? "START only works from a browser on the control Orin itself"
     : !rd.ok ? "not ready: see \"Ready to start?\" below" : "ARM the car: the policy drives. Click twice within 5 s.";
   const jobLabel = job.kind === "scan" ? "calibrate" : job.kind === "fleet" ? "apply fleet"
-    : job.kind === "flash" ? "flash car" : "initialize";
+    : job.kind === "flash" ? "flash car" : job.kind === "bench" ? "use this car" : "initialize";
   $("init").disabled = $("scan").disabled = !(canCtl && S.can_init) || armedNow || !!job.running;
   const usb = S.usb_esp || [], flashConfirming = Date.now() < flashConfirmUntil;
   $("flash").disabled = !(canCtl && S.can_init) || armedNow || !!job.running || usb.length !== 1;
@@ -659,11 +711,30 @@ function render() {
     : `Build the firmware and flash the car on ${usb[0]} (about 2.5 min). Click twice within 5 s. `
       + "The car reboots; its saved settings (index, pins, servo, radio) are kept. Close any serial monitor first.";
   renderFleet();
+  renderBench(canCtl, armedNow, job);
   $("manualbtn").disabled = !manualOn && (!canCtl || armedNow || !(c && fresh("control")));
   $("manualbtn").title = !canCtl ? "MANUAL DRIVE only works from a browser on the control Orin itself"
     : armedNow ? "the policy is driving (ARMED): press STOP first"
     : !(c && fresh("control")) ? "the controller is not running (INITIALIZE)"
-    : "Drive car 0 by hand with W A S D. Click again (or STOP) to end.";
+    : `Drive car ${+$("mcar").value || 0} by hand with W A S D. Click again (or STOP) to end.`;
+  // The car picker: every car the controller has, the one on the USB cable (or else the first
+  // that answers) picked until the operator picks one. Rebuilt only when the list changes, so
+  // an open menu is not yanked away by the next telemetry update.
+  const mcars = (c && c.cars) || [];
+  const sig = mcars.map((x) => `${x.idx}|${x.addr}|${x.ack_age_s != null && x.ack_age_s < 1}`).join(",");
+  if (sig !== mcarSig) {
+    mcarSig = sig;
+    const keep = $("mcar").value;
+    const tags = (S.fleet && S.fleet.tags) || [];
+    $("mcar").innerHTML = mcars.map((x) => `<option value="${x.idx}">car ${x.idx}`
+      + (tags[x.idx] != null ? ` · tag ${tags[x.idx]}` : "")
+      + (String(x.addr).startsWith("serial:") ? " (USB cable)" : "")
+      + (x.ack_age_s != null && x.ack_age_s < 1 ? "" : " (silent)") + "</option>").join("");
+    const live = mcars.filter((x) => x.ack_age_s != null && x.ack_age_s < 1);
+    const best = live.find((x) => String(x.addr).startsWith("serial:")) || live[0];
+    $("mcar").value = mcarPicked && mcars.some((x) => String(x.idx) === keep) ? keep : String(best ? best.idx : 0);
+  }
+  $("mcar").disabled = manualOn;
   const mc = c && c.manual;
   $("manualsub").textContent = mc ? `controller: car ${mc.car} driven by hand, cmd [${mc.cmd.join(", ")}]`
     : manualOn ? "waiting for the controller…" : "";
@@ -728,9 +799,11 @@ function render() {
   const rtts = ((c && c.cars) || []).map((x) => x.rtt_ms).filter((x) => x != null);
   const radio = rtts.length ? rtts.reduce((a, b) => a + b, 0) / rtts.length / 2 : null;
   const parts = [["camera → pose sent", vis, COLORS.vision], ["controller", ctl, COLORS.control], ["radio (½ RTT)", radio, COLORS.radio]];
-  const scale = 120;
+  const budget = (S.ready && S.ready.budget_ms) || 100;     // the hub's: 150 ms for a 3-car model
+  const scale = budget * 1.2;
   $("latbar").innerHTML = parts.map(([_, x, col]) => x == null ? "" : `<div style="width:${(100 * x) / scale}%;background:${col}"></div>`).join("")
-    + `<span class="budget" style="left:${(100 * 100) / scale}%"></span>`;
+    + `<span class="budget" style="left:${(100 * budget) / scale}%"></span>`;
+  $("latsub").textContent = `camera → command p50, last ~60 s. Red line = ${budget} ms budget.`;
   $("latlegend").innerHTML = parts.map(([n, x, col]) => `<span><i style="background:${col}"></i>${n} ${ms(x)}</span>`).join("");
 
   // cars

@@ -368,16 +368,66 @@ class BleEndpoint:
                 "(needs 'ble' in its fw string)")
 
 
+# Finding three cars on one radio (measured 2026-12-03 on the control Orin, RTL8822CE shared
+# with WiFi): once it holds TWO links its scans report no advertisement at all (not even
+# other devices), yet it still opens a third link to a device it already knows. So every
+# scan records EVERY named device it sees, here, for all endpoints: the first scan, made
+# while nothing is connected, resolves the whole fleet, and each endpoint connects to the
+# device found then instead of scanning with the radio busy. A reconnect reuses it too:
+# BlueZ keeps an unconnected device for 30 s (TemporaryTimeout) after it was last seen or
+# disconnected, so the cache is trusted for SEEN_MAX_AGE_S after that.
+SEEN_MAX_AGE_S = 25.0
+_seen: dict[str, tuple[float, object]] = {}          # name -> (monotonic time, BLEDevice)
+_seen_lock = threading.Lock()
+# BlueZ runs one LE connection attempt at a time ("InProgress" for the rest): endpoints
+# that started together take turns instead of failing and backing off.
+_connect_lock = threading.Lock()
+
+
+def _remember(name: str, device, now: float | None = None) -> None:
+    with _seen_lock:
+        _seen[name] = (time.monotonic() if now is None else now, device)
+
+
+def _recent(name: str, now: float | None = None):
+    """The device last seen (or last disconnected) as ``name``, if BlueZ still has it."""
+    now = time.monotonic() if now is None else now
+    with _seen_lock:
+        hit = _seen.get(name)
+    return hit[1] if hit is not None and now - hit[0] <= SEEN_MAX_AGE_S else None
+
+
+async def _scan_for(name: str, timeout: float):
+    """Scan until ``name`` advertises (or timeout), recording every named device seen."""
+    from bleak import BleakScanner
+
+    found = asyncio.Event()
+
+    def on_adv(device, adv) -> None:
+        seen_as = adv.local_name or device.name
+        if seen_as:
+            _remember(seen_as, device)
+            if seen_as == name:
+                found.set()
+
+    async with BleakScanner(on_adv):
+        try:
+            await asyncio.wait_for(found.wait(), timeout)
+        except asyncio.TimeoutError:
+            return None
+    return _recent(name)
+
+
 async def _bleak_session(ep: BleEndpoint, stop: asyncio.Event, gen: int) -> None:
     """The radio, with bleak: find the car, connect, subscribe to TX, then pump
     the outgoing queue into RX until told to stop or the car disconnects."""
-    from bleak import BleakClient, BleakScanner
+    from bleak import BleakClient
 
     target = ep.target
     if target.is_address:
         device = target.peer
     else:
-        device = await BleakScanner.find_device_by_name(target.peer, timeout=SCAN_TIMEOUT_S)
+        device = _recent(target.peer) or await _scan_for(target.peer, SCAN_TIMEOUT_S)
         if device is None:
             raise BleLinkError(f"no BLE device advertising as {target.peer!r} seen in "
                                f"{SCAN_TIMEOUT_S:g} s")
@@ -387,7 +437,14 @@ async def _bleak_session(ep: BleEndpoint, stop: asyncio.Event, gen: int) -> None
         gone.set()
 
     client = BleakClient(device, timeout=CONNECT_TIMEOUT_S, disconnected_callback=on_disconnect)
-    await client.connect()
+    while not _connect_lock.acquire(blocking=False):      # one connection attempt at a time
+        await asyncio.sleep(0.05)
+    try:
+        # A failed attempt keeps the cached device: scanning is what fails while two links
+        # are up, and the entry expires with BlueZ's own copy (SEEN_MAX_AGE_S) anyway.
+        await client.connect()
+    finally:
+        _connect_lock.release()
     try:
         mtu = getattr(client, "mtu_size", None)
         await client.start_notify(TX_UUID, lambda _h, data: ep._on_rx(bytes(data), gen))
@@ -417,3 +474,5 @@ async def _bleak_session(ep: BleEndpoint, stop: asyncio.Event, gen: int) -> None
                 await step
             except Exception:       # noqa: BLE001
                 pass
+        if not target.is_address:
+            _remember(target.peer, device)      # BlueZ's 30 s keep-alive starts now

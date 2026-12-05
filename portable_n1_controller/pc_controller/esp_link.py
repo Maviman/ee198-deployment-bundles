@@ -84,18 +84,20 @@ DEFAULT_PORT = 8888
 DSCP_EF = 0xB8
 
 
-def command_packet(seq: int, actions: np.ndarray, *, estop: bool = False) -> dict:
+def command_packet(seq: int, actions: np.ndarray, *, estop: bool = False, phase: str | None = None) -> dict:
     """The command packet for one control tick, exactly as it goes on the wire.
 
     Shared by every transport (this UDP link, pc_controller/serial_link.py) so
     the bytes a car receives are identical by construction, whatever the pipe.
     Actions are clipped to [-1, 1] here -- the same clip the training env
-    applies to incoming actions.
+    applies to incoming actions. ``phase`` ("idle" | "chase" | "captured") sets
+    every car's status LED (firmware 2026.12+, older firmware ignores it); None
+    leaves it out, so the bytes are exactly what they always were.
     """
     flat = np.clip(np.asarray(actions, dtype=np.float64).ravel(), -1.0, 1.0)
     if flat.size % 2 != 0:
         raise ValueError(f"action vector length {flat.size} is not throttle/steer pairs")
-    return {
+    packet = {
         "seq": seq,
         "t": round(time.time(), 4),
         "estop": bool(estop),
@@ -104,6 +106,9 @@ def command_packet(seq: int, actions: np.ndarray, *, estop: bool = False) -> dic
             for i in range(0, flat.size, 2)
         ],
     }
+    if phase is not None:
+        packet["phase"] = phase
+    return packet
 
 
 def encode_packet(packet: dict) -> bytes:

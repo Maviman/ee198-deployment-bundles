@@ -169,6 +169,17 @@
  *   servo pin <n>                show / set the servo GPIO (default 19)
  *   scope                        measure the drive and servo pads (act servo)
  *   ramp [ms]                    show / set the drive soft-start (default 400, 0 = off)
+ *   led [high|low|test]          show the status LED / set its polarity / light R, G, B in turn
+ *
+ * STATUS LED (2026-12): an RGB LED on GPIO48 (red), GPIO47 (green), GPIO21 (blue).
+ *   BLUE = idle (stopped, disarmed, manual drive, no controller), RED = chasing (driven
+ *   in a run), GREEN = captured. The controller says which with an optional "phase"
+ *   field in its command packets ("idle" | "chase" | "captured"); a packet without one
+ *   (an older controller, the bench tools) shows RED while this car is driven and BLUE
+ *   while it is stopped. No packet for LED_STALE_MS: BLUE. `led high` (default) = a
+ *   common-cathode LED or one LED per pin to GND; `led low` = common-anode. The three
+ *   pins are reserved: `pins` and `servo pin` refuse them. GPIO48 is also the v1.1
+ *   DevKitC's on-board RGB LED data line, which may show a stray colour.
  *
  * PIN RULES (ESP32-S3-WROOM-1, DevKitC-1). The setter refuses anything else:
  *   OK:     1 2 4-18 21 39-42 45 46 47 48
@@ -215,7 +226,7 @@
 #include <ArduinoOTA.h>
 #endif
 
-#define FW_VERSION "2026.11-servo-ramp-uart-ble-wifinvs"
+#define FW_VERSION "2026.12-servo-ramp-uart-ble-wifinvs-led"
 
 const uint16_t UDP_PORT = 8888;
 
@@ -354,6 +365,70 @@ void parkPin(int p) {
   digitalWrite(p, BUTTON_ACTIVE_HIGH ? LOW : HIGH);
 }
 
+// ---------------------------------------------------------------- status LED
+// See STATUS LED at the top. Colour index: 0 red, 1 green, 2 blue.
+const int LED_PINS[3] = {48, 47, 21};
+const char *LED_NAMES[3] = {"RED", "GREEN", "BLUE"};
+const unsigned long LED_STALE_MS = 1500;   // a disarmed controller refreshes at 2 Hz
+enum Phase { PHASE_NONE = -1, PHASE_IDLE = 0, PHASE_CHASE = 1, PHASE_CAPTURED = 2 };
+Phase ledPhase = PHASE_NONE;
+unsigned long lastPhaseMs = 0;
+bool ledActiveHigh = true;
+bool ledOk[3] = {true, true, true};        // false: a pin stored for driving sits on it
+int ledShown = -2;                         // colour lit now; -1 none, -2 unknown
+
+bool isLedPin(int p) {
+  for (int v : LED_PINS) if (v == p) return true;
+  return false;
+}
+
+void writeLed(int colour) {                // -1 = all off
+  for (int k = 0; k < 3; k++)
+    if (ledOk[k]) digitalWrite(LED_PINS[k], ((k == colour) == ledActiveHigh) ? HIGH : LOW);
+  ledShown = colour;
+}
+
+int ledColourNow() {
+  Phase ph = (millis() - lastPhaseMs > LED_STALE_MS) ? PHASE_IDLE : ledPhase;
+  if (ph == PHASE_NONE) ph = failsafeActive ? PHASE_IDLE : PHASE_CHASE;
+  return ph == PHASE_CHASE ? 0 : ph == PHASE_CAPTURED ? 1 : 2;
+}
+
+void serviceLed() {
+  int c = ledColourNow();
+  if (c != ledShown) writeLed(c);
+}
+
+void configureLed() {
+  for (int k = 0; k < 3; k++) {
+    int p = LED_PINS[k];
+    bool clash = (act == ACT_SERVO && p == servoPin);
+    for (int b = 0; b < 4; b++) clash = clash || pins[b] == p;
+    ledOk[k] = !clash;                     // never fight a drive pin stored before the LED existed
+    if (clash) Serial.printf("LED %s (GPIO%d) OFF: that pin drives the car on this board\n", LED_NAMES[k], p);
+    else pinMode(p, OUTPUT);
+  }
+  ledShown = -2;
+  serviceLed();                            // lit now, not on the first loop pass
+}
+
+void printLed() {
+  int c = ledColourNow();
+  Serial.printf("LED: red GPIO48, green GPIO47, blue GPIO21, active %s (%s) | now %s (%s)\n",
+                ledActiveHigh ? "HIGH" : "LOW", ledActiveHigh ? "common cathode" : "common anode",
+                LED_NAMES[c], c == 0 ? "chasing" : c == 1 ? "captured" : "idle");
+}
+
+void runLedTest() {
+  Serial.println("LED test: RED, GREEN, BLUE, 0.7 s each");
+  for (int k = 0; k < 3; k++) {
+    Serial.printf("  %s\n", LED_NAMES[k]);
+    writeLed(k);
+    delay(700);
+  }
+  ledShown = -2;                           // back to the state colour on the next loop
+}
+
 bool pinAllowed(int p) {
   static const int ok[] = {1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
                            21, 39, 40, 41, 42, 45, 46, 47, 48};
@@ -390,7 +465,7 @@ const char *resetReason() {
 // ------------------------------------------------------------------ servo car
 bool servoPinAllowed(int p) {
   // The button pins, plus 19/20: native USB, unused (the console is the UART bridge).
-  return pinAllowed(p) || p == 19 || p == 20;
+  return (pinAllowed(p) && !isLedPin(p)) || p == 19 || p == 20;
 }
 
 int servoUsFor(double steer) {
@@ -577,6 +652,7 @@ void loadSettings() {
   modulated = prefs.getBool("btn_mod", DEFAULT_MODULATED);
   int r = prefs.getInt("radio", DEFAULT_RADIO);
   radio = (r >= RADIO_WIFI && r <= RADIO_BOTH) ? (Radio)r : DEFAULT_RADIO;
+  ledActiveHigh = prefs.getBool("led_hi", true);
   int s = prefs.getInt("slot_ms", DEFAULT_SLOT_MS);
   slotMs = (s >= 15 && s <= 200) ? s : DEFAULT_SLOT_MS;
   double lim = prefs.getDouble("thr_limit", DEFAULT_THROTTLE_LIMIT);
@@ -838,12 +914,12 @@ void handleConsoleLine(char *line) {
       int got = sscanf(arg, "%d %d %d %d %c", &p[0], &p[1], &p[2], &p[3], &extra);
       bool ok = (got == 4);
       for (int b = 0; b < 4 && ok; b++) {
-        ok = pinAllowed(p[b]) && !(act == ACT_SERVO && p[b] == servoPin);
+        ok = pinAllowed(p[b]) && !isLedPin(p[b]) && !(act == ACT_SERVO && p[b] == servoPin);
         for (int c = 0; c < b && ok; c++) ok = p[b] != p[c];
       }
       if (!ok) {
         Serial.println("REJECTED: pins <fwd> <back> <left> <right>, four different pins from "
-                       "1 2 4-18 21 39-42 45 46 47 48 (see PIN RULES in the source)");
+                       "1 2 4-18 39-42 45 46 (21 47 48 are the status LED; see PIN RULES in the source)");
       } else {
         goNeutral();
         detachServoCar();
@@ -870,6 +946,20 @@ void handleConsoleLine(char *line) {
     printSettings();
   } else if (strcmp(line, "scope") == 0) {
     runScope();
+  } else if (strcmp(line, "led") == 0) {
+    if (hasArg && strcmp(arg, "test") == 0) {
+      if (!refusedWhileDriving()) runLedTest();
+    } else if (hasArg && (strcmp(arg, "high") == 0 || strcmp(arg, "low") == 0)) {
+      if (!refusedWhileDriving()) {
+        ledActiveHigh = (arg[0] == 'h');
+        prefs.putBool("led_hi", ledActiveHigh);
+        ledShown = -2;                    // re-light with the new polarity
+        serviceLed();
+      }
+    } else if (hasArg) {
+      Serial.println("REJECTED: led [high|low|test]");
+    }
+    printLed();
   } else if (strcmp(line, "act") == 0) {
     if (hasArg && !refusedWhileDriving()) {
       Act a;
@@ -930,7 +1020,7 @@ void handleConsoleLine(char *line) {
     Serial.println("commands: index [n] | mode [mod|binary] | slot [ms] | limit [0.1..1] | "
                    "pins [fwd back left right] | radio [wifi|ble|both] | wifi [<ssid> <password>|clear] | test | "
                    "act [buttons|servo] | drive [pwm|binary] | servo [centre left right] | "
-                   "servo pin <n> | ramp [ms] | scope");
+                   "servo pin <n> | ramp [ms] | scope | led [high|low|test]");
   }
 }
 
@@ -1037,6 +1127,10 @@ void handlePacket(const char *text, const Reply &from) {
   if (seq > lastSeq || failsafeActive || (lastSeq - seq) > SEQ_RESYNC_GAP) {
     lastSeq = seq;
     applied = true;
+    const char *phase = doc["phase"] | "";   // the status LED (see STATUS LED above)
+    ledPhase = !*phase ? PHASE_NONE : strcmp(phase, "captured") == 0 ? PHASE_CAPTURED
+             : strcmp(phase, "chase") == 0 ? PHASE_CHASE : PHASE_IDLE;
+    lastPhaseMs = millis();
     if (estop) {
       goNeutral();
       if (!failsafeActive) {
@@ -1200,6 +1294,7 @@ void setup() {
   configurePins();
   configureActuator();
   goNeutral();
+  configureLed();          // BLUE (idle) from here on
 
   // BLE first, before any WiFi call: the coexistence layer is set up by whichever
   // radio starts first, and BLE before WiFi is the order the S3 accepts.
@@ -1236,6 +1331,7 @@ void setup() {
                   "car explicitly:  index <n>)\n", DEFAULT_CAR_INDEX);
   }
   printSettings();
+  printLed();
   Serial.println("UART: command frames (one JSON object per line) are accepted on this port "
                  "at 115200 baud:  run_controller.py --esp serial:<device>");
   Serial.printf("firmware %s, last reset: %s\n", FW_VERSION, resetReason());
@@ -1270,6 +1366,8 @@ void loop() {
     failsafeActive = true;
     Serial.println("FAILSAFE: command stream stalled -> buttons released");
   }
+
+  serviceLed();
 
   if (act == ACT_SERVO) {
     if (failsafeActive) servoCarNeutral();   // drive low, servo centred

@@ -39,6 +39,7 @@ HOST = FW / "test_host"
 SKETCH = FW / "esp32_receiver" / "esp32_receiver.ino"
 
 FWD, BACK, LEFT, RIGHT = 1, 2, 42, 41           # the sketch's default button GPIOs
+LED_RED, LED_GREEN, LED_BLUE = 48, 47, 21       # the status LED (active high by default)
 Event = namedtuple("Event", "ms kind text")
 
 
@@ -146,7 +147,13 @@ class Firmware:
 
     @property
     def pressed(self) -> list[int]:
-        return sorted(g for g, level in self.pins.items() if level)
+        return sorted(g for g, level in self.pins.items() if level and g not in (LED_RED, LED_GREEN, LED_BLUE))
+
+    @property
+    def led(self) -> list[str]:
+        """The status LED colours lit now (active-high wiring)."""
+        return [name for name, g in (("red", LED_RED), ("green", LED_GREEN), ("blue", LED_BLUE))
+                if self.pins.get(g)]
 
     def close(self) -> None:
         try:
@@ -213,7 +220,7 @@ def test_the_car_boots_and_listens_on_the_uart_with_no_wifi_at_all(fw):
 
 def test_pins_are_driven_released_at_boot_before_anything_else(fw):
     f = fw()
-    first = [e for e in f.boot if e.kind == "PIN"]
+    first = [e for e in f.boot if e.kind == "PIN" and int(e.text.split()[0]) not in (LED_RED, LED_GREEN, LED_BLUE)]
     assert {int(e.text.split()[0]): e.text.split()[1] for e in first} == {FWD: "0", BACK: "0", LEFT: "0", RIGHT: "0"}
 
 
@@ -690,3 +697,35 @@ def test_the_probe_reports_the_reset_reason_and_the_ramp(fw):
     f, _ = servo_car(fw, ramp_ms=400)
     info = json.loads(next(e.text for e in f.rx(b'{"probe":1}\n') if e.kind == "TX" and e.text.startswith('{"car"')))
     assert info["rst"] == "host" and info["ramp_ms"] == 400 and info["act"] == "servo"
+
+
+# ------------------------------------------------------------ status LED ----
+def phased(seq: int, phase: str | None, *pairs, estop: bool = False) -> bytes:
+    return encode_packet(command_packet(seq, np.array(pairs, dtype=float).ravel(), estop=estop, phase=phase))
+
+
+def test_the_status_led_is_blue_idle_red_chasing_green_captured(fw):
+    f = fw()
+    assert f.led == ["blue"], "idle from the first instant"
+    f.rx(frame(0, (0.5, 0.0)))
+    assert f.led == ["red"], "no phase field (older controller): driven = chasing"
+    f.rx(phased(1, "idle", (0.5, 0.0)))
+    assert f.led == ["blue"], "manual drive is driven but not chasing"
+    f.rx(phased(2, "chase", (0.5, 0.0)))
+    assert f.led == ["red"]
+    f.rx(phased(3, "captured", (0.0, 0.0), estop=True))
+    assert f.led == ["green"], "captured shows while the cars are stopped"
+    f.run(1000)
+    f.rx(phased(4, "captured", (0.0, 0.0), estop=True))
+    assert f.led == ["green"]
+    f.run(1600)
+    assert f.led == ["blue"], "no controller for 1.5 s: idle, whatever it last said"
+
+
+def test_the_led_polarity_flips_for_a_common_anode_led_and_its_pins_are_reserved(fw):
+    f = fw()
+    f.rx(b"led low\n")
+    lit = {g for g, level in f.pins.items() if g in (LED_RED, LED_GREEN, LED_BLUE) and not level}
+    assert lit == {LED_BLUE}, "active low: the lit colour is the one pulled LOW"
+    assert any("REJECTED" in line for line in logs(f.rx(b"pins 21 2 42 41\n")))
+    assert any("REJECTED" in line for line in logs(f.rx(b"pins 1 2 48 41\n")))
